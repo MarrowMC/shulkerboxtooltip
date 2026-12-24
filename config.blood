@@ -1,0 +1,356 @@
+namespace shulkerboxtooltip
+
+// Full client + server configuration matching upstream `Configuration` and
+// `ClientConfiguration` (22 options + 37 customizable color keys = 59 entries),
+// persisted cleanly via `marrow.Save.cfg_get` / `cfg_set` (`config/shulkerboxtooltip.bcfg`).
+
+/// Preview-category options (12 options, upstream ordinal 1).
+@derive(Copy, Eq)
+pub struct PreviewConfig {
+    /// Toggles the container preview window (default `true`).
+    pub enable: bool
+    /// Swaps compact and full preview modes when pressing the preview key (default `false`).
+    pub swap_modes: bool
+    /// Always displays the preview without holding the preview key (default `false`).
+    pub always_on: bool
+    /// How compact mode merges items with matching ID and differing components (default `.Separate`).
+    pub compact_preview_nbt_behavior: ItemStackMergingStrategy
+    /// Ordering of merged stacks in compact mode (default `.StackSize`).
+    pub compact_preview_order: CompactPreviewOrder
+    /// Default maximum number of items per row (`1..=MAX_ROW_SIZE_CAP`, default `9`).
+    pub default_max_row_size: i32
+    /// Whether the client attempts server handshake for Ender Chest sync (default `true`, restart required).
+    pub server_integration: bool
+    /// Preview window theme (default `.ShulkerBoxTooltip`).
+    pub theme: Theme
+    /// Bundle preview window theme (default `.Vanilla`).
+    pub theme_bundle: BundleTheme
+    /// Preview window position relative to the item tooltip (default `.Inside`).
+    pub position: PreviewPosition
+    /// Whether large counts in compact previews are abbreviated (default `true`).
+    pub short_item_counts: bool
+    /// Whether unsupported items with `minecraft:container` still show a preview (default `true`).
+    pub generic_container_preview: bool
+}
+
+/// Tooltip-category options (4 options, upstream ordinal 2).
+@derive(Copy, Eq)
+pub struct TooltipConfig {
+    /// Show key hints in the container tooltip (default `true`).
+    pub show_key_hints: bool
+    /// Container summary tooltip style (default `.Mod`).
+    pub tooltip_type: TooltipType
+    /// Loot table info level when `tooltip_type == .Mod` (default `.Hide`).
+    pub loot_table_info_type: LootTableInfoType
+    /// Hide custom `minecraft:lore` on shulker box tooltips (default `false`).
+    pub hide_shulker_box_lore: bool
+}
+
+/// Colors-category options (1 toggle + 37 color keys, upstream ordinal 3, client-only).
+@derive(Copy, Eq)
+pub struct ColorsConfig {
+    /// Whether preview windows are tinted by their provider's `ColorKey` (default `true`).
+    pub colored_preview: bool
+    /// Customizable 24-bit RGB values for all 37 `ColorKey` entries.
+    pub palette: ColorTable
+}
+
+/// Controls-category options (3 keys, upstream ordinal 4, client-only).
+@derive(Copy, Eq)
+pub struct ControlsConfig {
+    /// Key held to open the stack preview (default Left Shift, `340`).
+    pub preview_key: u32
+    /// Key held alongside `preview_key` to open the full preview (default Left Alt, `342`).
+    pub full_preview_key: u32
+    /// Key held while previewing to lock the tooltip in place (default Left Control, `341`).
+    pub lock_tooltip_key: u32
+}
+
+/// Server-category options (2 `@Synchronize` options, upstream ordinal 5).
+@derive(Copy, Eq)
+pub struct ServerConfig {
+    /// Whether the server sends extra container data to clients (default `true`, restart required).
+    pub client_integration: bool
+    /// Ender Chest synchronization mode (default `.Active`, restart required).
+    pub ender_chest_sync_type: EnderChestSyncType
+}
+
+/// Complete client and server configuration snapshot.
+@derive(Copy, Eq)
+pub struct Config {
+    /// Preview window settings.
+    pub preview: PreviewConfig
+    /// Tooltip text and hint settings.
+    pub tooltip: TooltipConfig
+    /// Preview window tint settings.
+    pub colors: ColorsConfig
+    /// Preview, full-preview, and lock key bindings.
+    pub controls: ControlsConfig
+    /// Server-authoritative synchronized settings.
+    pub server: ServerConfig
+}
+
+/// Validation failure category for `Config`.
+@derive(Copy, Eq)
+pub enum ConfigError {
+    /// `preview.default_max_row_size` was `<= 0` or exceeded `MAX_ROW_SIZE_CAP`.
+    InvalidMaxRowSize
+    /// One or more palette entries exceeded `0x00FFFFFF`.
+    InvalidColor { pub key_idx: u8 }
+}
+
+/// Returns the canonical upstream default `Config`.
+@budget(max_heap_allocs: 0)
+pub fn Config.defaults() -> Config {
+    Config {
+        preview: PreviewConfig {
+            enable: true
+            swap_modes: false
+            always_on: false
+            compact_preview_nbt_behavior: .Separate
+            compact_preview_order: .StackSize
+            default_max_row_size: 9i32
+            server_integration: true
+            theme: .ShulkerBoxTooltip
+            theme_bundle: .Vanilla
+            position: .Inside
+            short_item_counts: true
+            generic_container_preview: true
+        }
+        tooltip: TooltipConfig {
+            show_key_hints: true
+            tooltip_type: .Mod
+            loot_table_info_type: .Hide
+            hide_shulker_box_lore: false
+        }
+        colors: ColorsConfig {
+            colored_preview: true
+            palette: ColorTable.defaults()
+        }
+        controls: ControlsConfig {
+            preview_key: DEFAULT_PREVIEW_KEY
+            full_preview_key: DEFAULT_FULL_PREVIEW_KEY
+            lock_tooltip_key: DEFAULT_LOCK_TOOLTIP_KEY
+        }
+        server: ServerConfig {
+            client_integration: true
+            ender_chest_sync_type: .Active
+        }
+    }
+}
+
+/// Validates `cfg`, returning the first `ConfigError` or `.None` when valid.
+@budget(max_heap_allocs: 0)
+pub fn validate_config(cfg: Config) -> Option<ConfigError> {
+    if cfg.preview.default_max_row_size <= 0i32 || cfg.preview.default_max_row_size > MAX_ROW_SIZE_CAP.to_i32() {
+        return .Some(.InvalidMaxRowSize)
+    }
+    let i: u64 = 0u64
+    while i < COLOR_KEY_COUNT {
+        if cfg.colors.palette.rgb[i] > 0x00FF_FFFFu32 {
+            return .Some(.InvalidColor { key_idx: i.to_u8() })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `default_max_row_size` satisfies upstream `GreaterThanZero` and safety cap.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_max_row_size(v: i32) -> bool {
+    v > 0i32 && v <= MAX_ROW_SIZE_CAP.to_i32()
+}
+
+/// Resets server-synchronized fields on a client joining a remote server prior to handshake.
+/// Matches upstream `ConfigurationHandler.reinitClientSideSyncedValues`.
+@budget(max_heap_allocs: 0)
+pub fn reinit_client_synced_values(mut cfg: Config) {
+    cfg.server.client_integration = false
+    cfg.server.ender_chest_sync_type = .None
+}
+
+/// Copies `to_save` into `active` while preserving `active.server` (the server-synced values),
+/// matching upstream `ConfigurationHandler.saveToFile`.
+@budget(max_heap_allocs: 0)
+pub fn apply_saved_preserving_server_sync(to_save: Config, active_server: ServerConfig, has_remote_sync: bool) -> Config {
+    let out: Config = to_save
+    if has_remote_sync {
+        out.server = active_server
+    }
+    out
+}
+
+/// Returns `true` when changing from `prev` to `next` alters any `@RequiresRestart` option.
+@budget(max_heap_allocs: 0)
+pub fn config_requires_restart(prev: Config, next: Config) -> bool {
+    prev.preview.server_integration != next.preview.server_integration
+        || prev.server.client_integration != next.server.client_integration
+        || prev.server.ender_chest_sync_type != next.server.ender_chest_sync_type
+}
+
+/// Returns `true` when server-backed Ender Chest integration is active under `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn is_server_integration_active(cfg: Config) -> bool {
+    cfg.preview.server_integration
+        && cfg.server.client_integration
+        && cfg.server.ender_chest_sync_type != .None
+}
+
+priv fn cfg_bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn cfg_read_i32(key: str, fallback: i32) -> i32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    let parsed: i64 = try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } => return fallback,
+        std.Overflow { .. } => return fallback,
+    }
+    if parsed < -2_147_483_648i64 || parsed > 2_147_483_647i64 {
+        return fallback
+    }
+    parsed.to_i32()
+}
+
+priv fn cfg_read_key(key: str, fallback: u32) -> u32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    if t == "key.keyboard.unknown" {
+        return KEY_UNBOUND
+    }
+    let code: u32 = key_from_translation_key(t)
+    if code == KEY_UNBOUND {
+        KEY_UNBOUND
+    } else {
+        code
+    }
+}
+
+/// Loads `Config` from `marrow.Save` (`config/shulkerboxtooltip.bcfg`).
+/// Invalid or missing individual entries fall back cleanly to defaults so a corrupt
+/// config value never traps; if `default_max_row_size` fails validation, it resets to `9`.
+pub fn config_load() -> Config needs { marrow.Save } {
+    let d: Config = Config.defaults()
+    let cfg: Config = d
+
+    cfg.preview.enable = marrow.cfg_bool("preview.enable", d.preview.enable)
+    cfg.preview.swap_modes = marrow.cfg_bool("preview.swap_modes", d.preview.swap_modes)
+    cfg.preview.always_on = marrow.cfg_bool("preview.always_on", d.preview.always_on)
+
+    let nbt_s: str = marrow.Save.cfg_get("preview.compact_preview_nbt_behavior", "").trim()
+    if !nbt_s.is_empty() {
+        cfg.preview.compact_preview_nbt_behavior = merging_strategy_from_str(nbt_s) ?? d.preview.compact_preview_nbt_behavior
+    }
+    let ord_s: str = marrow.Save.cfg_get("preview.compact_preview_order", "").trim()
+    if !ord_s.is_empty() {
+        cfg.preview.compact_preview_order = compact_order_from_str(ord_s) ?? d.preview.compact_preview_order
+    }
+    let row_sz: i32 = cfg_read_i32("preview.default_max_row_size", d.preview.default_max_row_size)
+    cfg.preview.default_max_row_size = if is_valid_max_row_size(row_sz) { row_sz } else { d.preview.default_max_row_size }
+    cfg.preview.server_integration = marrow.cfg_bool("preview.server_integration", d.preview.server_integration)
+
+    let th_s: str = marrow.Save.cfg_get("preview.theme", "").trim()
+    if !th_s.is_empty() {
+        cfg.preview.theme = theme_from_str(th_s) ?? d.preview.theme
+    }
+    let bth_s: str = marrow.Save.cfg_get("preview.theme_bundle", "").trim()
+    if !bth_s.is_empty() {
+        cfg.preview.theme_bundle = bundle_theme_from_str(bth_s) ?? d.preview.theme_bundle
+    }
+    let pos_s: str = marrow.Save.cfg_get("preview.position", "").trim()
+    if !pos_s.is_empty() {
+        cfg.preview.position = preview_position_from_str(pos_s) ?? d.preview.position
+    }
+    cfg.preview.short_item_counts = marrow.cfg_bool("preview.short_item_counts", d.preview.short_item_counts)
+    cfg.preview.generic_container_preview = marrow.cfg_bool("preview.generic_container_preview", d.preview.generic_container_preview)
+
+    cfg.tooltip.show_key_hints = marrow.cfg_bool("tooltip.show_key_hints", d.tooltip.show_key_hints)
+    let tt_s: str = marrow.Save.cfg_get("tooltip.type", "").trim()
+    if !tt_s.is_empty() {
+        cfg.tooltip.tooltip_type = tooltip_type_from_str(tt_s) ?? d.tooltip.tooltip_type
+    }
+    let lt_s: str = marrow.Save.cfg_get("tooltip.loot_table_info_type", "").trim()
+    if !lt_s.is_empty() {
+        cfg.tooltip.loot_table_info_type = loot_table_info_from_str(lt_s) ?? d.tooltip.loot_table_info_type
+    }
+    cfg.tooltip.hide_shulker_box_lore = marrow.cfg_bool("tooltip.hide_shulker_box_lore", d.tooltip.hide_shulker_box_lore)
+
+    cfg.colors.colored_preview = marrow.cfg_bool("colors.colored_preview", d.colors.colored_preview)
+    let i: u64 = 0u64
+    while i < COLOR_KEY_COUNT {
+        let idx: u8 = i.to_u8()
+        let ck: str = color_key_cfg_key(idx)
+        let raw_c: str = marrow.Save.cfg_get(ck, "")
+        if !raw_c.trim().is_empty() {
+            if parse_hex_rgb(raw_c) is .Some(rgb) {
+                color_table_set(mut cfg.colors.palette, idx, rgb)
+            }
+        }
+        i += 1u64
+    }
+
+    cfg.controls.preview_key = cfg_read_key("controls.preview_key", d.controls.preview_key)
+    cfg.controls.full_preview_key = cfg_read_key("controls.full_preview_key", d.controls.full_preview_key)
+    cfg.controls.lock_tooltip_key = cfg_read_key("controls.lock_tooltip_key", d.controls.lock_tooltip_key)
+
+    cfg.server.client_integration = marrow.cfg_bool("server.client_integration", d.server.client_integration)
+    let ec_s: str = marrow.Save.cfg_get("server.ender_chest_sync_type", "").trim()
+    if !ec_s.is_empty() {
+        cfg.server.ender_chest_sync_type = ec_sync_type_from_str(ec_s) ?? d.server.ender_chest_sync_type
+    }
+
+    if validate_config(cfg) is .Some(_) {
+        return Config.defaults()
+    }
+    cfg
+}
+
+/// Persists a validated `Config` to `marrow.Save` (`config/shulkerboxtooltip.bcfg`).
+/// Returns `false` without writing if `validate_config(cfg)` fails.
+pub fn config_save(cfg: Config) -> bool needs { marrow.Save } {
+    if validate_config(cfg) is .Some(_) {
+        return false
+    }
+    marrow.Save.cfg_set("preview.enable", cfg_bool_str(cfg.preview.enable))
+    marrow.Save.cfg_set("preview.swap_modes", cfg_bool_str(cfg.preview.swap_modes))
+    marrow.Save.cfg_set("preview.always_on", cfg_bool_str(cfg.preview.always_on))
+    marrow.Save.cfg_set("preview.compact_preview_nbt_behavior", merging_strategy_to_str(cfg.preview.compact_preview_nbt_behavior))
+    marrow.Save.cfg_set("preview.compact_preview_order", compact_order_to_str(cfg.preview.compact_preview_order))
+    marrow.Save.cfg_set("preview.default_max_row_size", "${cfg.preview.default_max_row_size}")
+    marrow.Save.cfg_set("preview.server_integration", cfg_bool_str(cfg.preview.server_integration))
+    marrow.Save.cfg_set("preview.theme", theme_to_str(cfg.preview.theme))
+    marrow.Save.cfg_set("preview.theme_bundle", bundle_theme_to_str(cfg.preview.theme_bundle))
+    marrow.Save.cfg_set("preview.position", preview_position_to_str(cfg.preview.position))
+    marrow.Save.cfg_set("preview.short_item_counts", cfg_bool_str(cfg.preview.short_item_counts))
+    marrow.Save.cfg_set("preview.generic_container_preview", cfg_bool_str(cfg.preview.generic_container_preview))
+
+    marrow.Save.cfg_set("tooltip.show_key_hints", cfg_bool_str(cfg.tooltip.show_key_hints))
+    marrow.Save.cfg_set("tooltip.type", tooltip_type_to_str(cfg.tooltip.tooltip_type))
+    marrow.Save.cfg_set("tooltip.loot_table_info_type", loot_table_info_to_str(cfg.tooltip.loot_table_info_type))
+    marrow.Save.cfg_set("tooltip.hide_shulker_box_lore", cfg_bool_str(cfg.tooltip.hide_shulker_box_lore))
+
+    marrow.Save.cfg_set("colors.colored_preview", cfg_bool_str(cfg.colors.colored_preview))
+    let i: u64 = 0u64
+    while i < COLOR_KEY_COUNT {
+        let idx: u8 = i.to_u8()
+        marrow.Save.cfg_set(color_key_cfg_key(idx), format_hex_rgb(color_table_get(cfg.colors.palette, idx)))
+        i += 1u64
+    }
+
+    marrow.Save.cfg_set("controls.preview_key", key_to_translation_key(cfg.controls.preview_key))
+    marrow.Save.cfg_set("controls.full_preview_key", key_to_translation_key(cfg.controls.full_preview_key))
+    marrow.Save.cfg_set("controls.lock_tooltip_key", key_to_translation_key(cfg.controls.lock_tooltip_key))
+
+    marrow.Save.cfg_set("server.client_integration", cfg_bool_str(cfg.server.client_integration))
+    marrow.Save.cfg_set("server.ender_chest_sync_type", ec_sync_type_to_str(cfg.server.ender_chest_sync_type))
+    true
+}

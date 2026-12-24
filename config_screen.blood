@@ -1,0 +1,961 @@
+namespace shulkerboxtooltip
+
+// Native Minecraft-styled 5-tab configuration screen matching upstream
+// `impl/config/gui/ConfigScreen.java` and `DESIGN_BIBLE.md`.
+// Uses `kit_vanilla` beveled 9-slice panels, fused tabs, a single recessed
+// scrollable list well with a chunky pixel scrollbar, flat borderless rows,
+// per-entry Reset (`R`) and Undo (`U`) buttons, live RGB color swatches,
+// keybind capture, validation, unsaved-changes confirmation, restart-required
+// notice, and two-step Escape handling. Strictly session-only (never persisted).
+
+/// Number of configuration tabs (`Preview`, `Tooltip`, `Colors`, `Controls`, `Server`).
+pub const CONFIG_TAB_COUNT: u32 = 5u32
+
+/// Tab index: Preview (12 options).
+pub const TAB_PREVIEW: u32 = 0u32
+/// Tab index: Tooltip (4 options).
+pub const TAB_TOOLTIP: u32 = 1u32
+/// Tab index: Colors (1 toggle + 3 category headers + 37 color keys).
+pub const TAB_COLORS: u32 = 2u32
+/// Tab index: Controls (3 key bindings).
+pub const TAB_CONTROLS: u32 = 3u32
+/// Tab index: Server (prefix notice + 2 synchronized options).
+pub const TAB_SERVER: u32 = 4u32
+
+priv const CS_ROW_H: i32 = 22i32
+priv const CS_HDR_H: i32 = 18i32
+priv const CS_SMALL_BTN: i32 = 18i32
+priv const CS_SCROLL_W: i32 = 10i32
+priv const CS_BACKDROP_RGBA: u32 = 0x0000_0099u32
+priv const CS_MODAL_DIM_RGBA: u32 = 0x0000_00B0u32
+priv const CS_ROW_HOVER_RGBA: u32 = 0xFFFF_FF14u32
+priv const CS_SWATCH_BORDER_RGBA: u32 = 0x0000_00FFu32
+priv const CS_SWATCH_RIM_RGBA: u32 = 0xA0A0_A0FFu32
+priv const CS_BLUR_FOCUS_ID: u64 = 0u64
+
+/// Active modal overlay inside `ConfigScreen`.
+@derive(Copy, Eq)
+pub enum ConfigModal {
+    /// No modal dialog open.
+    None
+    /// Confirm discarding unsaved edits.
+    ConfirmDiscard
+    /// Notify the player that a saved option requires restarting Minecraft.
+    RestartRequired
+}
+
+/// Which key binding is currently awaiting a key press (`Controls` tab).
+@derive(Copy, Eq)
+pub enum KeyCaptureTarget {
+    /// Not capturing a key.
+    None
+    /// Capturing `controls.preview_key`.
+    Preview
+    /// Capturing `controls.full_preview_key`.
+    FullPreview
+    /// Capturing `controls.lock_tooltip_key`.
+    LockTooltip
+}
+
+/// Action emitted by `config_screen_render` or `config_screen_handle_escape`.
+@derive(Copy, Eq)
+pub enum ConfigScreenAction {
+    /// Keep the screen open with no persistence action.
+    None
+    /// Close the screen without saving.
+    Close
+    /// Persist `editing` config and close the screen immediately.
+    SaveAndClose
+    /// Persist `editing` config and keep the screen open showing the restart-required modal.
+    SaveAndShowRestart
+}
+
+/// Session-only UI state for the native configuration screen.
+pub struct ConfigScreenState {
+    /// Whether the config screen is currently open.
+    pub open: bool
+    /// Active tab index (`0..5`).
+    pub active_tab: u32
+    /// Snapshot of the saved config when the screen was opened (Undo baseline).
+    pub baseline: Config
+    /// Mutable working copy being edited.
+    pub editing: Config
+    /// Text buffer for `preview.default_max_row_size`.
+    pub row_size_text: str
+    /// Whether `row_size_text` currently parses to a valid row size (`1..=MAX_ROW_SIZE_CAP`).
+    pub row_size_valid: bool
+    /// Text buffers for the 37 hex color fields (length `37`).
+    pub color_texts: Vec<str>
+    /// Per-color validity flags (length `37`).
+    pub color_valid: [bool; 37]
+    /// Active keybind capture target.
+    pub capturing: KeyCaptureTarget
+    /// Active modal dialog.
+    pub modal: ConfigModal
+    /// Per-tab vertical scroll offset in GUI pixels.
+    pub scroll_y: [f32; 5]
+    /// Whether any `Ui.text_edit` box reported focus on the last rendered frame.
+    pub text_focused: bool
+    /// Whether a one-shot blur was requested via first `Escape`.
+    pub blur_pending: bool
+    /// Whether we are waiting for `MarrowScreen` to acknowledge `open_local_screen`.
+    pub open_grace_ticks: u32
+}
+
+/// Constructs a closed `ConfigScreenState`.
+pub fn ConfigScreenState.new() -> ConfigScreenState {
+    let d: Config = Config.defaults()
+    let texts: Vec<str> = Vec.with_capacity<str>(COLOR_KEY_COUNT)
+    let i: u64 = 0u64
+    while i < COLOR_KEY_COUNT {
+        texts.push(format_hex_rgb(color_table_get(d.colors.palette, i.to_u8())))
+        i += 1u64
+    }
+    ConfigScreenState {
+        open: false
+        active_tab: TAB_PREVIEW
+        baseline: d
+        editing: d
+        row_size_text: "9"
+        row_size_valid: true
+        color_texts: texts
+        color_valid: [true; 37]
+        capturing: .None
+        modal: .None
+        scroll_y: [0.0f32; 5]
+        text_focused: false
+        blur_pending: false
+        open_grace_ticks: 0u32
+    }
+}
+
+/// Opens the configuration screen, initializing `baseline` and `editing` from `saved`.
+pub fn config_screen_open(mut cs: ConfigScreenState, saved: Config) {
+    cs.open = true
+    cs.active_tab = TAB_PREVIEW
+    cs.baseline = saved
+    cs.editing = saved
+    cs.row_size_text = "${saved.preview.default_max_row_size}"
+    cs.row_size_valid = is_valid_max_row_size(saved.preview.default_max_row_size)
+    cs.color_texts.clear()
+    let i: u64 = 0u64
+    while i < COLOR_KEY_COUNT {
+        cs.color_texts.push(format_hex_rgb(color_table_get(saved.colors.palette, i.to_u8())))
+        cs.color_valid[i] = true
+        i += 1u64
+    }
+    cs.capturing = .None
+    cs.modal = .None
+    cs.scroll_y = [0.0f32; 5]
+    cs.text_focused = false
+    cs.blur_pending = false
+    cs.open_grace_ticks = 10u32
+}
+
+/// Clears all session-only config-screen state (called on close, world load, and shutdown).
+pub fn config_screen_reset(mut cs: ConfigScreenState) {
+    cs.open = false
+    cs.capturing = .None
+    cs.modal = .None
+    cs.text_focused = false
+    cs.blur_pending = false
+    cs.open_grace_ticks = 0u32
+}
+
+/// Returns the number of invalid text/value fields currently in `cs`.
+@budget(max_heap_allocs: 0)
+pub fn config_screen_error_count(cs: ConfigScreenState) -> u32 {
+    let errs: u32 = if cs.row_size_valid { 0u32 } else { 1u32 }
+    let i: u64 = 0u64
+    while i < COLOR_KEY_COUNT {
+        if !cs.color_valid[i] {
+            errs += 1u32
+        }
+        i += 1u64
+    }
+    if errs == 0u32 && validate_config(cs.editing) is .Some(_) {
+        return 1u32
+    }
+    errs
+}
+
+/// Returns `true` when all editable fields are valid.
+@budget(max_heap_allocs: 0)
+pub fn config_screen_is_valid(cs: ConfigScreenState) -> bool {
+    config_screen_error_count(cs) == 0u32
+}
+
+/// Returns `true` when `editing` differs from `baseline` (or any field has an unsaved invalid edit).
+@budget(max_heap_allocs: 0)
+pub fn config_screen_is_dirty(cs: ConfigScreenState) -> bool {
+    cs.editing != cs.baseline || !config_screen_is_valid(cs)
+}
+
+/// Applies a captured key press while `cs.capturing != .None`.
+/// Pressing `Escape` unbinds the key (matching upstream `ConfigCategoryTab.keyPressed`).
+/// Returns `true` if the key event was consumed.
+@budget(max_heap_allocs: 0)
+pub fn config_screen_apply_captured_key(mut cs: ConfigScreenState, key_code: u32) -> bool {
+    if !cs.open || cs.capturing == .None {
+        return false
+    }
+    let bound: u32 = if key_code == marrow.KEY_ESCAPE { KEY_UNBOUND } else { key_code }
+    match cs.capturing {
+        .None => return false,
+        .Preview => cs.editing.controls.preview_key = bound,
+        .FullPreview => cs.editing.controls.full_preview_key = bound,
+        .LockTooltip => cs.editing.controls.lock_tooltip_key = bound,
+    }
+    cs.capturing = .None
+    true
+}
+
+/// Updates `row_size_text` and validates it against `1..=MAX_ROW_SIZE_CAP`.
+pub fn config_screen_set_row_size_text(mut cs: ConfigScreenState, text: str) {
+    cs.row_size_text = truncate_utf8(text, 8u64)
+    let t: str = cs.row_size_text.trim()
+    if t.is_empty() {
+        cs.row_size_valid = false
+        return
+    }
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if parsed is .Some(v) {
+        if v > 0i64 && v <= MAX_ROW_SIZE_CAP.to_i64() {
+            cs.editing.preview.default_max_row_size = v.to_i32()
+            cs.row_size_valid = true
+            return
+        }
+    }
+    cs.row_size_valid = false
+}
+
+/// Updates color field `idx` (`0..37`) and validates it as a 1..=6-digit hex RGB value.
+pub fn config_screen_set_color_text(mut cs: ConfigScreenState, idx: u8, text: str) {
+    let i: u64 = idx.to_u64()
+    if i >= COLOR_KEY_COUNT || i >= cs.color_texts.len() {
+        return
+    }
+    let bounded: str = truncate_utf8(text, 10u64)
+    cs.color_texts[i] = bounded.clone()
+    if parse_hex_rgb(bounded) is .Some(rgb) {
+        color_table_set(mut cs.editing.colors.palette, idx, rgb)
+        cs.color_valid[i] = true
+    } else {
+        cs.color_valid[i] = false
+    }
+}
+
+/// Handles `Escape` with two-step semantics: modal dismiss -> key-capture unbind ->
+/// text-box blur -> discard confirmation (if dirty) -> close.
+@budget(max_heap_allocs: 0)
+pub fn config_screen_handle_escape(mut cs: ConfigScreenState) -> ConfigScreenAction {
+    if !cs.open {
+        return .None
+    }
+    match cs.modal {
+        .ConfirmDiscard => {
+            cs.modal = .None
+            return .None
+        },
+        .RestartRequired => {
+            cs.modal = .None
+            return .Close
+        },
+        .None => {},
+    }
+    if cs.capturing != .None {
+        let _: bool = config_screen_apply_captured_key(mut cs, marrow.KEY_ESCAPE)
+        return .None
+    }
+    if cs.text_focused {
+        cs.text_focused = false
+        cs.blur_pending = true
+        return .None
+    }
+    if config_screen_is_dirty(cs) {
+        cs.modal = .ConfirmDiscard
+        return .None
+    }
+    .Close
+}
+
+/// Triggers the `Save & Quit` button logic if `cs` is dirty and valid.
+@budget(max_heap_allocs: 0)
+pub fn config_screen_request_save(mut cs: ConfigScreenState) -> ConfigScreenAction {
+    if !config_screen_is_dirty(cs) || !config_screen_is_valid(cs) {
+        return .None
+    }
+    let need_restart: bool = config_requires_restart(cs.baseline, cs.editing)
+    cs.baseline = cs.editing
+    if need_restart {
+        cs.modal = .RestartRequired
+        .SaveAndShowRestart
+    } else {
+        .SaveAndClose
+    }
+}
+
+/// Computes the centered panel rectangle `(x, y, w, h)` in logical GUI pixels,
+/// leaving room above for the 20px fused tab strip at both `640x360` and `1146x480`.
+@budget(max_heap_allocs: 0)
+pub fn config_screen_panel_rect(screen_w: i32, screen_h: i32) -> IntRect {
+    let pw: i32 = clamp_i32(screen_w - 32i32, 280i32, 460i32)
+    let ph: i32 = clamp_i32(screen_h - 52i32, 180i32, 304i32)
+    let safe_w: i32 = if pw > screen_w { screen_w } else { pw }
+    let safe_h: i32 = if ph + 24i32 > screen_h {
+        if screen_h > 24i32 { screen_h - 24i32 } else { screen_h }
+    } else {
+        ph
+    }
+    let px: i32 = (screen_w - safe_w) / 2i32
+    let py: i32 = (screen_h - safe_h + 18i32) / 2i32
+    IntRect { x: if px < 0i32 { 0i32 } else { px }, y: if py < 20i32 { 20i32 } else { py }, w: safe_w, h: safe_h }
+}
+
+priv fn cs_tab_content_height(tab: u32) -> i32 {
+    match tab {
+        0u32 => 12i32 * CS_ROW_H + 8i32,
+        1u32 => 4i32 * CS_ROW_H + 8i32,
+        2u32 => (1i32 + 37i32) * CS_ROW_H + 3i32 * CS_HDR_H + 12i32,
+        3u32 => 3i32 * CS_ROW_H + 8i32,
+        _ => 32i32 + 2i32 * CS_ROW_H + 8i32,
+    }
+}
+
+priv fn cs_row_chrome(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    tip_key: str,
+    err_key: str,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    is_modified: bool,
+    is_default: bool,
+    is_valid: bool,
+    interactive: bool,
+    mut hover_tip: str,
+    mut hover_err: bool,
+) -> (bool, bool) needs { marrow.Ui, marrow.Assets } {
+    let row_r: marrow.Rect = marrow.rect(rx.to_f32(), ry.to_f32(), rw.to_f32(), CS_ROW_H.to_f32())
+    let row_hov: bool = interactive && marrow.Ui.hit_test(row_r)
+    if row_hov {
+        draw_solid_rect(rx, ry, rw, CS_ROW_H - 1i32, CS_ROW_HOVER_RGBA)
+    }
+
+    let lbl_color: u32 = if !is_valid {
+        RGBA_RED
+    } else if is_modified {
+        RGBA_YELLOW
+    } else {
+        RGBA_WHITE
+    }
+    let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE
+    let show_lbl: str = if is_modified { "${label} *" } else { label.clone() }
+    marrow.Ui.glyph_run("", show_lbl, (rx + 6i32).to_f32(), (ry + 6i32).to_f32(), 0u8, 1.0f32, lbl_color, flags)
+
+    // Hover tooltip on the label region (left of the 176px control cluster).
+    let lbl_w: i32 = if rw > 184i32 { rw - 180i32 } else { 80i32 }
+    if interactive && marrow.Ui.hit_test(marrow.rect(rx.to_f32(), ry.to_f32(), lbl_w.to_f32(), CS_ROW_H.to_f32())) {
+        if !is_valid && !err_key.is_empty() {
+            hover_tip = tr(err_key)
+            hover_err = true
+        } else if !tip_key.is_empty() {
+            hover_tip = tr(tip_key)
+            hover_err = false
+        }
+    }
+
+    let by: i32 = ry + 2i32
+    let ux: i32 = rx + rw - CS_SMALL_BTN - 4i32
+    let rbx: i32 = ux - CS_SMALL_BTN - 2i32
+    let reset_lbl: str = tr("shulkerboxtooltip.config.reset_to_default.small")
+    let undo_lbl: str = tr("shulkerboxtooltip.config.undo.small")
+    let reset_r: marrow.Rect = marrow.rect(rbx.to_f32(), by.to_f32(), CS_SMALL_BTN.to_f32(), CS_SMALL_BTN.to_f32())
+    let undo_r: marrow.Rect = marrow.rect(ux.to_f32(), by.to_f32(), CS_SMALL_BTN.to_f32(), CS_SMALL_BTN.to_f32())
+    let did_reset: bool = kit_vanilla.mc_button_sdk(th, "${id}.reset", reset_lbl, interactive && !is_default, reset_r)
+    let did_undo: bool = kit_vanilla.mc_button_sdk(th, "${id}.undo", undo_lbl, interactive && is_modified, undo_r)
+    if interactive && marrow.Ui.hit_test(reset_r) {
+        hover_tip = tr("shulkerboxtooltip.config.reset_to_default.full")
+        hover_err = false
+    } else if interactive && marrow.Ui.hit_test(undo_r) {
+        hover_tip = tr("shulkerboxtooltip.config.undo.full")
+        hover_err = false
+    }
+    (did_reset, did_undo)
+}
+
+priv fn cs_ctrl_rect(rx: i32, ry: i32, rw: i32, ctrl_w: i32) -> marrow.Rect {
+    let right: i32 = rx + rw - (CS_SMALL_BTN * 2i32 + 8i32)
+    marrow.rect((right - ctrl_w).to_f32(), (ry + 2i32).to_f32(), ctrl_w.to_f32(), CS_SMALL_BTN.to_f32())
+}
+
+priv fn cs_bool_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    opt_key: str,
+    cur: bool,
+    base: bool,
+    def: bool,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    interactive: bool,
+    mut hover_tip: str,
+    mut hover_err: bool,
+) -> bool needs { marrow.Ui, marrow.Assets } {
+    let (did_r, did_u): (bool, bool) = cs_row_chrome(
+        th, id, tr(opt_key), "${opt_key}.tooltip", "",
+        rx, ry, rw, cur != base, cur == def, true, interactive,
+        mut hover_tip, mut hover_err,
+    )
+    let val_lbl: str = if cur { tr("options.on") } else { tr("options.off") }
+    let cr: marrow.Rect = cs_ctrl_rect(rx, ry, rw, 128i32)
+    let clicked: bool = kit_vanilla.mc_button_sdk(th, id, val_lbl, interactive, cr)
+    if did_r {
+        def
+    } else if did_u {
+        base
+    } else if clicked {
+        !cur
+    } else {
+        cur
+    }
+}
+
+priv fn cs_enum_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    opt_key: str,
+    labels: [str],
+    cur: u32,
+    base: u32,
+    def: u32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    interactive: bool,
+    mut hover_tip: str,
+    mut hover_err: bool,
+) -> u32 needs { marrow.Ui, marrow.Assets } {
+    let (did_r, did_u): (bool, bool) = cs_row_chrome(
+        th, id, tr(opt_key), "${opt_key}.tooltip", "",
+        rx, ry, rw, cur != base, cur == def, true, interactive,
+        mut hover_tip, mut hover_err,
+    )
+    let cr: marrow.Rect = cs_ctrl_rect(rx, ry, rw, 128i32)
+    let next: u32 = if interactive {
+        kit_vanilla.mc_cycle_button_sdk(th, id, "", labels, cur, cr)
+    } else {
+        let lbl: str = if cur.to_u64() < labels.len() { labels[cur.to_u64()].clone() } else { "" }
+        let _: bool = kit_vanilla.mc_button_sdk(th, id, lbl, false, cr)
+        cur
+    }
+    if did_r {
+        def
+    } else if did_u {
+        base
+    } else {
+        next
+    }
+}
+
+priv fn cs_key_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    opt_key: str,
+    target: KeyCaptureTarget,
+    mut capturing: KeyCaptureTarget,
+    cur: u32,
+    base: u32,
+    def: u32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    interactive: bool,
+    mut hover_tip: str,
+    mut hover_err: bool,
+) -> u32 needs { marrow.Ui, marrow.Assets } {
+    let (did_r, did_u): (bool, bool) = cs_row_chrome(
+        th, id, tr(opt_key), "${opt_key}.tooltip", "",
+        rx, ry, rw, cur != base, cur == def, true, interactive,
+        mut hover_tip, mut hover_err,
+    )
+    let name: str = key_display_name(cur)
+    let is_cap: bool = capturing == target
+    let btn_lbl: str = if is_cap { "> ${name} <" } else { name }
+    let cr: marrow.Rect = cs_ctrl_rect(rx, ry, rw, 128i32)
+    let clicked: bool = kit_vanilla.mc_button_sdk(th, id, btn_lbl, interactive, cr)
+    if is_cap {
+        draw_frame_1px(cr.x.to_i32(), cr.y.to_i32(), cr.w.to_i32(), cr.h.to_i32(), RGBA_YELLOW)
+    }
+    if did_r {
+        if is_cap { capturing = .None }
+        def
+    } else if did_u {
+        if is_cap { capturing = .None }
+        base
+    } else {
+        if clicked {
+            capturing = if is_cap { .None } else { target }
+        }
+        cur
+    }
+}
+
+priv fn cs_category_header(label: str, rx: i32, ry: i32, rw: i32) needs { marrow.Ui } {
+    let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE
+    marrow.Ui.glyph_run("", label, (rx + 6i32).to_f32(), (ry + 5i32).to_f32(), 0u8, 1.0f32, RGBA_GOLD, flags)
+    draw_solid_rect(rx + 6i32, ry + CS_HDR_H - 2i32, rw - 12i32, 1i32, 0x5555_55AAu32)
+}
+
+priv fn cs_row_visible(ry: i32, rh: i32, clip_y: i32, clip_h: i32) -> bool {
+    ry + rh >= clip_y && ry <= clip_y + clip_h
+}
+
+/// Renders the native 5-tab `ConfigScreen` and returns any requested lifecycle action.
+pub fn config_screen_render(mut cs: ConfigScreenState) -> ConfigScreenAction needs { marrow.Ui, marrow.Assets } {
+    if !cs.open {
+        return .None
+    }
+    let (vw_f, vh_f): (f32, f32) = marrow.Ui.viewport()
+    let vw: i32 = std.f32.floor(vw_f).to_i32()
+    let vh: i32 = std.f32.floor(vh_f).to_i32()
+    if vw <= 0i32 || vh <= 0i32 {
+        return .None
+    }
+    if cs.blur_pending {
+        marrow.Ui.set_focus(CS_BLUR_FOCUS_ID)
+        cs.blur_pending = false
+    }
+
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let d: Config = Config.defaults()
+    let interactive: bool = cs.modal == .None
+    let action: ConfigScreenAction = .None
+
+    // Full-screen dim backdrop absorbing all pointer clicks so nothing hits the 3D world.
+    marrow.Ui.push_layer(marrow.UiLayer.Base)
+    draw_solid_rect(0i32, 0i32, vw, vh, CS_BACKDROP_RGBA)
+    let _bg: marrow.Interaction = marrow.Ui.sense("sbt.cfg.backdrop", marrow.UiRole.Panel, "", marrow.rect(0.0f32, 0.0f32, vw.to_f32(), vh.to_f32()))
+    marrow.Ui.capture_mouse()
+
+    let pr: IntRect = config_screen_panel_rect(vw, vh)
+    let tab_labels: [str; 5] = [
+        tr("shulkerboxtooltip.config.category.preview"),
+        tr("shulkerboxtooltip.config.category.tooltip"),
+        tr("shulkerboxtooltip.config.category.colors"),
+        tr("shulkerboxtooltip.config.category.controls"),
+        tr("shulkerboxtooltip.config.category.server"),
+    ]
+
+    // Main beveled stone panel (also publishes HUD exclusion rect).
+    kit_vanilla.container_panel_sdk(
+        th,
+        "sbt.cfg.panel",
+        tr("shulkerboxtooltip.config.title"),
+        marrow.rect(pr.x.to_f32(), pr.y.to_f32(), pr.w.to_f32(), pr.h.to_f32()),
+    )
+
+    // Physically fused top tab strip.
+    let tab_r: marrow.Rect = marrow.rect((pr.x + 6i32).to_f32(), (pr.y - 20i32).to_f32(), (pr.w - 12i32).to_f32(), 22.0f32)
+    marrow.Ui.r#region("sbt.cfg.tabs.excl", tab_r, true)
+    let next_tab: u32 = kit_vanilla.mc_tabs_sdk(th, "sbt.cfg.tab", tab_labels, cs.active_tab, tab_r)
+    if interactive && next_tab != cs.active_tab && next_tab < CONFIG_TAB_COUNT {
+        cs.active_tab = next_tab
+        cs.capturing = .None
+    }
+
+    // Single recessed list well + chunky scrollbar.
+    let well_x: i32 = pr.x + 8i32
+    let well_y: i32 = pr.y + 20i32
+    let well_w: i32 = pr.w - 16i32 - CS_SCROLL_W - 2i32
+    let well_h: i32 = pr.h - 52i32
+    let inner_r: marrow.Rect = kit_vanilla.mc_list_well_sdk(
+        th,
+        "sbt.cfg.well",
+        marrow.rect(well_x.to_f32(), well_y.to_f32(), well_w.to_f32(), well_h.to_f32()),
+    )
+    let ix: i32 = inner_r.x.to_i32()
+    let iy: i32 = inner_r.y.to_i32()
+    let iw: i32 = inner_r.w.to_i32()
+    let ih: i32 = inner_r.h.to_i32()
+
+    let content_h: f32 = cs_tab_content_height(cs.active_tab).to_f32()
+    let view_h: f32 = inner_r.h
+    let scroll_id: str = "sbt.cfg.scroll.${cs.active_tab}"
+    let cur_scroll: f32 = if interactive {
+        marrow.Ui.scroll_offset(scroll_id, inner_r, content_h, view_h, 18.0f32)
+    } else {
+        cs.scroll_y[cs.active_tab.to_u64()]
+    }
+    let track_r: marrow.Rect = marrow.rect((well_x + well_w + 2i32).to_f32(), well_y.to_f32(), CS_SCROLL_W.to_f32(), well_h.to_f32())
+    let next_scroll: f32 = kit_vanilla.mc_scrollbar_sdk(th, "${scroll_id}.bar", track_r, view_h, content_h, cur_scroll)
+    if interactive && next_scroll != cur_scroll {
+        marrow.Ui.set_scroll_offset(scroll_id, next_scroll)
+    }
+    cs.scroll_y[cs.active_tab.to_u64()] = next_scroll
+
+    let hover_tip: str = ""
+    let hover_err: bool = false
+    let any_focused: bool = false
+    let sy_base: i32 = iy + 4i32 - std.f32.floor(next_scroll).to_i32()
+
+    marrow.Ui.push_clip(inner_r)
+
+    if cs.active_tab == TAB_PREVIEW {
+        let ry: i32 = sy_base
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            cs.editing.preview.enable = cs_bool_row(th, "sbt.cfg.p.enable", "shulkerboxtooltip.config.option.preview.enable", cs.editing.preview.enable, cs.baseline.preview.enable, d.preview.enable, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            cs.editing.preview.swap_modes = cs_bool_row(th, "sbt.cfg.p.swap", "shulkerboxtooltip.config.option.preview.swap_modes", cs.editing.preview.swap_modes, cs.baseline.preview.swap_modes, d.preview.swap_modes, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            cs.editing.preview.always_on = cs_bool_row(th, "sbt.cfg.p.always", "shulkerboxtooltip.config.option.preview.always_on", cs.editing.preview.always_on, cs.baseline.preview.always_on, d.preview.always_on, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            let opts: [str; 3] = [
+                tr("shulkerboxtooltip.config.item_stack_merging_strategy.ignore"),
+                tr("shulkerboxtooltip.config.item_stack_merging_strategy.first_item"),
+                tr("shulkerboxtooltip.config.item_stack_merging_strategy.separate"),
+            ]
+            let ci: u32 = match cs.editing.preview.compact_preview_nbt_behavior { .Ignore => 0u32, .FirstItem => 1u32, .Separate => 2u32 }
+            let bi: u32 = match cs.baseline.preview.compact_preview_nbt_behavior { .Ignore => 0u32, .FirstItem => 1u32, .Separate => 2u32 }
+            let ni: u32 = cs_enum_row(th, "sbt.cfg.p.merge", "shulkerboxtooltip.config.option.preview.compact_preview_nbt_behavior", opts, ci, bi, 2u32, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+            cs.editing.preview.compact_preview_nbt_behavior = match ni { 0u32 => .Ignore, 1u32 => .FirstItem, _ => .Separate }
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            let opts: [str; 2] = [
+                tr("shulkerboxtooltip.config.compact_preview_order.stack_size"),
+                tr("shulkerboxtooltip.config.compact_preview_order.preview_order"),
+            ]
+            let ci: u32 = match cs.editing.preview.compact_preview_order { .StackSize => 0u32, .PreviewOrder => 1u32 }
+            let bi: u32 = match cs.baseline.preview.compact_preview_order { .StackSize => 0u32, .PreviewOrder => 1u32 }
+            let ni: u32 = cs_enum_row(th, "sbt.cfg.p.order", "shulkerboxtooltip.config.option.preview.compact_preview_order", opts, ci, bi, 0u32, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+            cs.editing.preview.compact_preview_order = if ni == 1u32 { .PreviewOrder } else { .StackSize }
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            let is_mod: bool = !cs.row_size_valid || cs.editing.preview.default_max_row_size != cs.baseline.preview.default_max_row_size
+            let is_def: bool = cs.row_size_valid && cs.editing.preview.default_max_row_size == d.preview.default_max_row_size
+            let (did_r, did_u): (bool, bool) = cs_row_chrome(
+                th, "sbt.cfg.p.row",
+                tr("shulkerboxtooltip.config.option.preview.default_max_row_size"),
+                "shulkerboxtooltip.config.option.preview.default_max_row_size.tooltip",
+                "shulkerboxtooltip.config.validator.greater_than_zero",
+                ix, ry, iw, is_mod, is_def, cs.row_size_valid, interactive,
+                mut hover_tip, mut hover_err,
+            )
+            let cr: marrow.Rect = cs_ctrl_rect(ix, ry, iw, 128i32)
+            let opts_b: u8 = if interactive { 0u8 } else { marrow.EDIT_FLAG_READ_ONLY }
+            let res: marrow.InputResult = marrow.Ui.text_edit("sbt.cfg.p.row.edit", cs.row_size_text, "9", 8u32, cr, opts_b)
+            if res.focused { any_focused = true }
+            if res.changed && interactive {
+                config_screen_set_row_size_text(mut cs, res.value)
+            }
+            if !cs.row_size_valid {
+                draw_frame_1px(cr.x.to_i32(), cr.y.to_i32(), cr.w.to_i32(), cr.h.to_i32(), RGBA_RED)
+            }
+            if did_r {
+                config_screen_set_row_size_text(mut cs, "${d.preview.default_max_row_size}")
+            } else if did_u {
+                config_screen_set_row_size_text(mut cs, "${cs.baseline.preview.default_max_row_size}")
+            }
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            cs.editing.preview.server_integration = cs_bool_row(th, "sbt.cfg.p.srvint", "shulkerboxtooltip.config.option.preview.server_integration", cs.editing.preview.server_integration, cs.baseline.preview.server_integration, d.preview.server_integration, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            let opts: [str; 2] = [
+                tr("shulkerboxtooltip.config.theme.shulkerboxtooltip"),
+                tr("shulkerboxtooltip.config.theme.vanilla"),
+            ]
+            let ci: u32 = match cs.editing.preview.theme { .ShulkerBoxTooltip => 0u32, .Vanilla => 1u32 }
+            let bi: u32 = match cs.baseline.preview.theme { .ShulkerBoxTooltip => 0u32, .Vanilla => 1u32 }
+            let ni: u32 = cs_enum_row(th, "sbt.cfg.p.theme", "shulkerboxtooltip.config.option.preview.theme", opts, ci, bi, 0u32, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+            cs.editing.preview.theme = if ni == 1u32 { .Vanilla } else { .ShulkerBoxTooltip }
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            let opts: [str; 3] = [
+                tr("shulkerboxtooltip.config.theme.shulkerboxtooltip"),
+                tr("shulkerboxtooltip.config.theme.vanilla"),
+                tr("shulkerboxtooltip.config.theme.vanilla_plus"),
+            ]
+            let ci: u32 = match cs.editing.preview.theme_bundle { .ShulkerBoxTooltip => 0u32, .Vanilla => 1u32, .VanillaPlus => 2u32 }
+            let bi: u32 = match cs.baseline.preview.theme_bundle { .ShulkerBoxTooltip => 0u32, .Vanilla => 1u32, .VanillaPlus => 2u32 }
+            let ni: u32 = cs_enum_row(th, "sbt.cfg.p.btheme", "shulkerboxtooltip.config.option.preview.theme_bundle", opts, ci, bi, 1u32, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+            cs.editing.preview.theme_bundle = match ni { 0u32 => .ShulkerBoxTooltip, 2u32 => .VanillaPlus, _ => .Vanilla }
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            let opts: [str; 4] = [
+                tr("shulkerboxtooltip.config.preview_position.inside"),
+                tr("shulkerboxtooltip.config.preview_position.outside"),
+                tr("shulkerboxtooltip.config.preview_position.outside_top"),
+                tr("shulkerboxtooltip.config.preview_position.outside_bottom"),
+            ]
+            let ci: u32 = match cs.editing.preview.position { .Inside => 0u32, .Outside => 1u32, .OutsideTop => 2u32, .OutsideBottom => 3u32 }
+            let bi: u32 = match cs.baseline.preview.position { .Inside => 0u32, .Outside => 1u32, .OutsideTop => 2u32, .OutsideBottom => 3u32 }
+            let ni: u32 = cs_enum_row(th, "sbt.cfg.p.pos", "shulkerboxtooltip.config.option.preview.position", opts, ci, bi, 0u32, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+            cs.editing.preview.position = match ni { 1u32 => .Outside, 2u32 => .OutsideTop, 3u32 => .OutsideBottom, _ => .Inside }
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            cs.editing.preview.short_item_counts = cs_bool_row(th, "sbt.cfg.p.short", "shulkerboxtooltip.config.option.preview.short_item_counts", cs.editing.preview.short_item_counts, cs.baseline.preview.short_item_counts, d.preview.short_item_counts, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        }
+        ry += CS_ROW_H
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            cs.editing.preview.generic_container_preview = cs_bool_row(th, "sbt.cfg.p.generic", "shulkerboxtooltip.config.option.preview.generic_container_preview", cs.editing.preview.generic_container_preview, cs.baseline.preview.generic_container_preview, d.preview.generic_container_preview, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        }
+    } else if cs.active_tab == TAB_TOOLTIP {
+        let ry: i32 = sy_base
+        cs.editing.tooltip.show_key_hints = cs_bool_row(th, "sbt.cfg.t.hints", "shulkerboxtooltip.config.option.tooltip.show_key_hints", cs.editing.tooltip.show_key_hints, cs.baseline.tooltip.show_key_hints, d.tooltip.show_key_hints, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        ry += CS_ROW_H
+        let tt_opts: [str; 3] = [
+            tr("shulkerboxtooltip.config.tooltip_type.vanilla"),
+            tr("shulkerboxtooltip.config.tooltip_type.mod"),
+            tr("shulkerboxtooltip.config.tooltip_type.none"),
+        ]
+        let tci: u32 = match cs.editing.tooltip.tooltip_type { .Vanilla => 0u32, .Mod => 1u32, .None => 2u32 }
+        let tbi: u32 = match cs.baseline.tooltip.tooltip_type { .Vanilla => 0u32, .Mod => 1u32, .None => 2u32 }
+        let tni: u32 = cs_enum_row(th, "sbt.cfg.t.type", "shulkerboxtooltip.config.option.tooltip.type", tt_opts, tci, tbi, 1u32, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        cs.editing.tooltip.tooltip_type = match tni { 0u32 => .Vanilla, 2u32 => .None, _ => .Mod }
+        ry += CS_ROW_H
+        let lt_opts: [str; 3] = [
+            tr("shulkerboxtooltip.config.loot_table_info_type.hide"),
+            tr("shulkerboxtooltip.config.loot_table_info_type.simple"),
+            tr("shulkerboxtooltip.config.loot_table_info_type.advanced"),
+        ]
+        let lci: u32 = match cs.editing.tooltip.loot_table_info_type { .Hide => 0u32, .Simple => 1u32, .Advanced => 2u32 }
+        let lbi: u32 = match cs.baseline.tooltip.loot_table_info_type { .Hide => 0u32, .Simple => 1u32, .Advanced => 2u32 }
+        let lni: u32 = cs_enum_row(th, "sbt.cfg.t.loot", "shulkerboxtooltip.config.option.tooltip.loot_table_info_type", lt_opts, lci, lbi, 0u32, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        cs.editing.tooltip.loot_table_info_type = match lni { 1u32 => .Simple, 2u32 => .Advanced, _ => .Hide }
+        ry += CS_ROW_H
+        cs.editing.tooltip.hide_shulker_box_lore = cs_bool_row(th, "sbt.cfg.t.lore", "shulkerboxtooltip.config.option.tooltip.hide_shulker_box_lore", cs.editing.tooltip.hide_shulker_box_lore, cs.baseline.tooltip.hide_shulker_box_lore, d.tooltip.hide_shulker_box_lore, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+    } else if cs.active_tab == TAB_COLORS {
+        let ry: i32 = sy_base
+        if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+            cs.editing.colors.colored_preview = cs_bool_row(th, "sbt.cfg.c.enabled", "shulkerboxtooltip.config.option.colors.colored_preview", cs.editing.colors.colored_preview, cs.baseline.colors.colored_preview, d.colors.colored_preview, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        }
+        ry += CS_ROW_H
+        let i: u64 = 0u64
+        while i < COLOR_KEY_COUNT {
+            let idx: u8 = i.to_u8()
+            if idx == 0u8 || idx == 3u8 || idx == 20u8 {
+                if cs_row_visible(ry, CS_HDR_H, iy, ih) {
+                    cs_category_header(tr(color_category_lang_key(color_key_category(idx))), ix, ry, iw)
+                }
+                ry += CS_HDR_H
+            }
+            if cs_row_visible(ry, CS_ROW_H, iy, ih) {
+                let cur_rgb: u32 = color_table_get(cs.editing.colors.palette, idx)
+                let base_rgb: u32 = color_table_get(cs.baseline.colors.palette, idx)
+                let def_rgb: u32 = color_key_default_rgb(idx)
+                let valid: bool = cs.color_valid[i]
+                let is_mod: bool = !valid || cur_rgb != base_rgb
+                let is_def: bool = valid && cur_rgb == def_rgb
+                let row_id: str = "sbt.cfg.c.${i}"
+                let (did_r, did_u): (bool, bool) = cs_row_chrome(
+                    th, row_id, tr_color_key(idx), "",
+                    "shulkerboxtooltip.config.validator.invalid_color",
+                    ix, ry, iw, is_mod, is_def, valid, interactive,
+                    mut hover_tip, mut hover_err,
+                )
+                let full_cr: marrow.Rect = cs_ctrl_rect(ix, ry, iw, 128i32)
+                let sw_x: i32 = full_cr.x.to_i32()
+                let sw_y: i32 = full_cr.y.to_i32()
+                // 18x18 pixel-bordered live color swatch.
+                let swatch_rgba: u32 = if valid { rgb_to_rgba(cur_rgb, 0xFFu8) } else { 0x3300_00FFu32 }
+                draw_solid_rect(sw_x, sw_y, 18i32, 18i32, CS_SWATCH_BORDER_RGBA)
+                draw_frame_1px(sw_x + 1i32, sw_y + 1i32, 16i32, 16i32, if valid { CS_SWATCH_RIM_RGBA } else { RGBA_RED })
+                draw_solid_rect(sw_x + 2i32, sw_y + 2i32, 14i32, 14i32, swatch_rgba)
+
+                let edit_r: marrow.Rect = marrow.rect((sw_x + 20i32).to_f32(), sw_y.to_f32(), 108.0f32, 18.0f32)
+                let opts_b: u8 = if interactive { 0u8 } else { marrow.EDIT_FLAG_READ_ONLY }
+                let cur_txt: str = if i < cs.color_texts.len() { cs.color_texts[i].clone() } else { format_hex_rgb(cur_rgb) }
+                let res: marrow.InputResult = marrow.Ui.text_edit("${row_id}.edit", cur_txt, "#ffffff", 9u32, edit_r, opts_b)
+                if res.focused { any_focused = true }
+                if res.changed && interactive {
+                    config_screen_set_color_text(mut cs, idx, res.value)
+                }
+                if !cs.color_valid[i] {
+                    draw_frame_1px(edit_r.x.to_i32(), edit_r.y.to_i32(), edit_r.w.to_i32(), edit_r.h.to_i32(), RGBA_RED)
+                }
+                if did_r {
+                    config_screen_set_color_text(mut cs, idx, format_hex_rgb(def_rgb))
+                } else if did_u {
+                    config_screen_set_color_text(mut cs, idx, format_hex_rgb(base_rgb))
+                }
+            }
+            ry += CS_ROW_H
+            i += 1u64
+        }
+    } else if cs.active_tab == TAB_CONTROLS {
+        let ry: i32 = sy_base
+        let cap: KeyCaptureTarget = cs.capturing
+        cs.editing.controls.preview_key = cs_key_row(th, "sbt.cfg.k.preview", "shulkerboxtooltip.config.option.controls.preview_key", .Preview, mut cap, cs.editing.controls.preview_key, cs.baseline.controls.preview_key, d.controls.preview_key, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        ry += CS_ROW_H
+        cs.editing.controls.full_preview_key = cs_key_row(th, "sbt.cfg.k.full", "shulkerboxtooltip.config.option.controls.full_preview_key", .FullPreview, mut cap, cs.editing.controls.full_preview_key, cs.baseline.controls.full_preview_key, d.controls.full_preview_key, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        ry += CS_ROW_H
+        cs.editing.controls.lock_tooltip_key = cs_key_row(th, "sbt.cfg.k.lock", "shulkerboxtooltip.config.option.controls.lock_tooltip_key", .LockTooltip, mut cap, cs.editing.controls.lock_tooltip_key, cs.baseline.controls.lock_tooltip_key, d.controls.lock_tooltip_key, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        cs.capturing = cap
+    } else {
+        let ry: i32 = sy_base
+        let note: str = tr("shulkerboxtooltip.config.option.server.client_integration.prefix")
+        let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE
+        let wrapped: Vec<str> = cs_wrap_text(note, (iw - 12i32).to_f32())
+        let li: u64 = 0u64
+        while li < wrapped.len() && li < 3u64 {
+            marrow.Ui.glyph_run("", wrapped[li], (ix + 6i32).to_f32(), (ry + 2i32 + li.to_i32() * 10i32).to_f32(), 0u8, 1.0f32, RGBA_GRAY, flags)
+            li += 1u64
+        }
+        ry += 32i32
+        cs.editing.server.client_integration = cs_bool_row(th, "sbt.cfg.s.clint", "shulkerboxtooltip.config.option.server.client_integration", cs.editing.server.client_integration, cs.baseline.server.client_integration, d.server.client_integration, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        ry += CS_ROW_H
+        let ec_opts: [str; 3] = [
+            tr("shulkerboxtooltip.config.ender_chest_sync_type.none"),
+            tr("shulkerboxtooltip.config.ender_chest_sync_type.active"),
+            tr("shulkerboxtooltip.config.ender_chest_sync_type.passive"),
+        ]
+        let eci: u32 = match cs.editing.server.ender_chest_sync_type { .None => 0u32, .Active => 1u32, .Passive => 2u32 }
+        let ebi: u32 = match cs.baseline.server.ender_chest_sync_type { .None => 0u32, .Active => 1u32, .Passive => 2u32 }
+        let eni: u32 = cs_enum_row(th, "sbt.cfg.s.ecsync", "shulkerboxtooltip.config.option.server.ender_chest_sync_type", ec_opts, eci, ebi, 1u32, ix, ry, iw, interactive, mut hover_tip, mut hover_err)
+        cs.editing.server.ender_chest_sync_type = match eni { 0u32 => .None, 2u32 => .Passive, _ => .Active }
+    }
+
+    marrow.Ui.pop_clip()
+    cs.text_focused = any_focused
+
+    // Footer buttons: Cancel/Discard Changes and Save & Quit/Error!.
+    let dirty: bool = config_screen_is_dirty(cs)
+    let valid: bool = config_screen_is_valid(cs)
+    let quit_lbl: str = if dirty { tr("shulkerboxtooltip.config.quit.unsaved") } else { tr("gui.cancel") }
+    let save_lbl: str = if valid { tr("shulkerboxtooltip.config.save") } else { tr("shulkerboxtooltip.config.cannot_save") }
+    let btn_w: i32 = clamp_i32((pr.w - 28i32) / 2i32, 100i32, 190i32)
+    let gap: i32 = 8i32
+    let fx: i32 = pr.x + (pr.w - (btn_w * 2i32 + gap)) / 2i32
+    let fy: i32 = pr.y + pr.h - 26i32
+    let quit_r: marrow.Rect = marrow.rect(fx.to_f32(), fy.to_f32(), btn_w.to_f32(), 20.0f32)
+    let save_r: marrow.Rect = marrow.rect((fx + btn_w + gap).to_f32(), fy.to_f32(), btn_w.to_f32(), 20.0f32)
+
+    if kit_vanilla.mc_button_sdk(th, "sbt.cfg.quit", quit_lbl, interactive, quit_r) {
+        if dirty {
+            cs.modal = .ConfirmDiscard
+        } else {
+            action = .Close
+        }
+    }
+    if kit_vanilla.mc_button_sdk(th, "sbt.cfg.save", save_lbl, interactive && dirty && valid, save_r) {
+        action = config_screen_request_save(mut cs)
+    }
+
+    marrow.Ui.pop_layer()
+
+    // Modal dialogs on Popover layer.
+    if cs.modal != .None {
+        marrow.Ui.push_layer(marrow.UiLayer.Popover)
+        draw_solid_rect(0i32, 0i32, vw, vh, CS_MODAL_DIM_RGBA)
+        let _md: marrow.Interaction = marrow.Ui.sense("sbt.cfg.modal.bg", marrow.UiRole.Popover, "", marrow.rect(0.0f32, 0.0f32, vw.to_f32(), vh.to_f32()))
+        marrow.Ui.capture_mouse()
+
+        let mw: i32 = clamp_i32(vw - 40i32, 240i32, 340i32)
+        let mh: i32 = 104i32
+        let mx: i32 = (vw - mw) / 2i32
+        let my: i32 = (vh - mh) / 2i32
+        let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE
+
+        match cs.modal {
+            .ConfirmDiscard => {
+                kit_vanilla.container_panel_sdk(th, "sbt.cfg.modal.discard", tr("shulkerboxtooltip.config.quit.confirm.title"), marrow.rect(mx.to_f32(), my.to_f32(), mw.to_f32(), mh.to_f32()))
+                let lines: Vec<str> = cs_wrap_text(tr("shulkerboxtooltip.config.quit.confirm.warning"), (mw - 20i32).to_f32())
+                let li: u64 = 0u64
+                while li < lines.len() && li < 4u64 {
+                    marrow.Ui.glyph_run("", lines[li], (mx + 10i32).to_f32(), (my + 26i32 + li.to_i32() * 11i32).to_f32(), 0u8, 1.0f32, RGBA_WHITE, flags)
+                    li += 1u64
+                }
+                let bw: i32 = (mw - 28i32) / 2i32
+                let by: i32 = my + mh - 28i32
+                if kit_vanilla.mc_button_sdk(th, "sbt.cfg.modal.discard.yes", tr("shulkerboxtooltip.config.quit.confirm"), true, marrow.rect((mx + 10i32).to_f32(), by.to_f32(), bw.to_f32(), 20.0f32)) {
+                    cs.modal = .None
+                    action = .Close
+                }
+                if kit_vanilla.mc_button_sdk(th, "sbt.cfg.modal.discard.no", tr("gui.cancel"), true, marrow.rect((mx + 18i32 + bw).to_f32(), by.to_f32(), bw.to_f32(), 20.0f32)) {
+                    cs.modal = .None
+                }
+            },
+            .RestartRequired => {
+                kit_vanilla.container_panel_sdk(th, "sbt.cfg.modal.restart", tr("shulkerboxtooltip.config.restart_required.title"), marrow.rect(mx.to_f32(), my.to_f32(), mw.to_f32(), mh.to_f32()))
+                let lines: Vec<str> = cs_wrap_text(tr("shulkerboxtooltip.config.restart_required"), (mw - 20i32).to_f32())
+                let li: u64 = 0u64
+                while li < lines.len() && li < 4u64 {
+                    marrow.Ui.glyph_run("", lines[li], (mx + 10i32).to_f32(), (my + 26i32 + li.to_i32() * 11i32).to_f32(), 0u8, 1.0f32, RGBA_WHITE, flags)
+                    li += 1u64
+                }
+                let bw: i32 = clamp_i32(mw - 40i32, 140i32, 200i32)
+                let bx: i32 = mx + (mw - bw) / 2i32
+                let by: i32 = my + mh - 28i32
+                if kit_vanilla.mc_button_sdk(th, "sbt.cfg.modal.restart.ok", tr("shulkerboxtooltip.config.ignore_restart"), true, marrow.rect(bx.to_f32(), by.to_f32(), bw.to_f32(), 20.0f32)) {
+                    cs.modal = .None
+                    action = .Close
+                }
+            },
+            .None => {},
+        }
+        marrow.Ui.pop_layer()
+    } else if !hover_tip.is_empty() {
+        let raw_lines: Vec<str> = hover_tip.split("\n")
+        if hover_err {
+            let colors: Vec<u32> = Vec.filled<u32>(raw_lines.len(), RGBA_RED)
+            kit_vanilla.draw_mc_tooltip_sdk("sbt.cfg.tip", "", raw_lines.view_of(), colors.view_of(), "")
+        } else {
+            kit_vanilla.mc_tooltip_themed_sdk(th, "sbt.cfg.tip", "", raw_lines.view_of())
+        }
+    }
+
+    action
+}
+
+priv fn cs_wrap_text(text: str, max_w: f32) -> Vec<str> needs { marrow.Ui } {
+    let out: Vec<str> = Vec.new<str>()
+    let words: Vec<str> = text.split(" ")
+    let cur: str = ""
+    let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w: str = words[i].clone()
+        if w.is_empty() {
+            i += 1u64
+            continue
+        }
+        if cur.is_empty() {
+            cur = w
+        } else {
+            let cand: str = "${cur} ${w}"
+            if marrow.Ui.measure_text(cand, 0u8, 1.0f32, flags) <= max_w {
+                cur = cand
+            } else {
+                out.push(cur)
+                cur = w
+            }
+        }
+        i += 1u64
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    out
+}

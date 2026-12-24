@@ -1,0 +1,171 @@
+namespace shulkerboxtooltip
+
+// Localization lookup via `marrow.Assets.localize` with complete built-in `en_us`
+// fallback covering all 103 upstream `assets/shulkerboxtooltip/lang/en_us.json` keys
+// plus vanilla color-key labels and `gui.cancel`, so raw keys are never shown.
+
+/// Maximum UTF-8 bytes copied from `marrow.Assets.localize` for one key.
+pub const MAX_LOCALIZED_BYTES: u64 = 1024u64
+
+/// Resolves `key` through `marrow.Assets.localize`, falling back to built-in `en_us`.
+pub fn tr(key: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n: u32 = marrow.Assets.localize(marrow.channel_hash(key), mut buf)
+    if n > 0u32 && n.to_u64() <= MAX_LOCALIZED_BYTES {
+        let decoded: Option<str> = try {
+            .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if decoded is .Some(s) {
+            if !s.is_empty() {
+                return s
+            }
+        }
+    }
+    tr_fallback_en_us(key)
+}
+
+/// Resolves `key` and substitutes the first `%s` (or `%d`) placeholder with `val`.
+pub fn tr_fmt_u32(key: str, val: u32) -> str needs { marrow.Assets } {
+    let tmpl: str = tr(key)
+    let num: str = "${val}"
+    if tmpl.contains("%s") {
+        return tmpl.replace("%s", num)
+    }
+    if tmpl.contains("%d") {
+        return tmpl.replace("%d", num)
+    }
+    "${tmpl} ${num}"
+}
+
+/// Resolves a `COLOR_*` label via `marrow.Assets.localize` with English fallback.
+pub fn tr_color_key(idx: u8) -> str needs { marrow.Assets } {
+    let key: str = color_key_lang_key(idx)
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.Assets.localize(marrow.channel_hash(key), mut buf)
+    if n > 0u32 && n.to_u64() <= 256u64 {
+        let decoded: Option<str> = try {
+            .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if decoded is .Some(s) {
+            if !s.is_empty() {
+                return s
+            }
+        }
+    }
+    color_key_fallback_label(idx)
+}
+
+/// Returns the built-in `en_us` string for `key`, or `key` itself if unknown.
+pub fn tr_fallback_en_us(key: str) -> str {
+    if key == "gui.cancel" { return "Cancel" }
+    if key == "options.on" { return "ON" }
+    if key == "options.off" { return "OFF" }
+    if key == "container.shulkerbox.contains" { return "Contains %s stack(s)" }
+    if key == "container.shulkerbox.empty" { return "Empty" }
+    if key == "container.shulkerbox.no_cache" { return "Open your ender chest to enable preview" }
+    if key == "shulkerboxtooltip.colors.shulkerboxtooltip.default" { return "Miscellaneous" }
+    if key == "shulkerboxtooltip.colors.shulkerboxtooltip.default.default" { return "Default" }
+    if key == "shulkerboxtooltip.colors.shulkerboxtooltip.default.generic_container" { return "Generic Container" }
+    if key == "shulkerboxtooltip.colors.shulkerboxtooltip.shulker_boxes" { return "Shulker Boxes" }
+    if key == "shulkerboxtooltip.colors.shulkerboxtooltip.bundles" { return "Bundles" }
+    if key == "shulkerboxtooltip.config.cannot_save" { return "Error!" }
+    if key == "shulkerboxtooltip.config.category.colors" { return "Colors" }
+    if key == "shulkerboxtooltip.config.category.controls" { return "Controls" }
+    if key == "shulkerboxtooltip.config.category.preview" { return "Preview" }
+    if key == "shulkerboxtooltip.config.category.server" { return "Server" }
+    if key == "shulkerboxtooltip.config.category.tooltip" { return "Tooltip" }
+    if key == "shulkerboxtooltip.config.ender_chest_sync_type.active" { return "Active" }
+    if key == "shulkerboxtooltip.config.ender_chest_sync_type.none" { return "None" }
+    if key == "shulkerboxtooltip.config.ender_chest_sync_type.passive" { return "Passive" }
+    if key == "shulkerboxtooltip.config.exit_minecraft" { return "Exit Minecraft" }
+    if key == "shulkerboxtooltip.config.ignore_restart" { return "Ignore and Continue" }
+    if key == "shulkerboxtooltip.config.item_stack_merging_strategy.first_item" { return "First Item" }
+    if key == "shulkerboxtooltip.config.item_stack_merging_strategy.ignore" { return "Ignore" }
+    if key == "shulkerboxtooltip.config.item_stack_merging_strategy.separate" { return "Separate Items" }
+    if key == "shulkerboxtooltip.config.loot_table_info_type.advanced" { return "Advanced" }
+    if key == "shulkerboxtooltip.config.loot_table_info_type.hide" { return "Hide" }
+    if key == "shulkerboxtooltip.config.loot_table_info_type.simple" { return "Simple" }
+    if key == "shulkerboxtooltip.config.option.colors.colored_preview" { return "Colored Preview Window" }
+    if key == "shulkerboxtooltip.config.option.colors.colored_preview.tooltip" { return "Controls whether the preview window should be colored." }
+    if key == "shulkerboxtooltip.config.option.controls.full_preview_key" { return "Open Stack Full Preview" }
+    if key == "shulkerboxtooltip.config.option.controls.full_preview_key.tooltip" { return "Press this key when hovering a container stack\nto open the full preview window" }
+    if key == "shulkerboxtooltip.config.option.controls.lock_tooltip_key" { return "Lock Tooltip" }
+    if key == "shulkerboxtooltip.config.option.controls.lock_tooltip_key.tooltip" { return "Hold this key when previewing a stack to lock the tooltip." }
+    if key == "shulkerboxtooltip.config.option.controls.preview_key" { return "Open Stack Preview" }
+    if key == "shulkerboxtooltip.config.option.controls.preview_key.tooltip" { return "Press this key when hovering a container stack\nto open the preview window" }
+    if key == "shulkerboxtooltip.config.option.preview.always_on" { return "Always On" }
+    if key == "shulkerboxtooltip.config.option.preview.always_on.tooltip" { return "If on, the preview is always displayed,\nregardless of the preview key being pressed." }
+    if key == "shulkerboxtooltip.config.option.preview.compact_preview_nbt_behavior" { return "Compact Preview Item Components" }
+    if key == "shulkerboxtooltip.config.option.preview.compact_preview_nbt_behavior.tooltip" { return "In compact mode, how should items with the same ID\nbut different component data be compacted?\nIgnored:\n Ignores component data\nFirst Item:\n Items are displayed as all having\n the same component as the first item\nSeparate:\n Separates items with different component data" }
+    if key == "shulkerboxtooltip.config.option.preview.compact_preview_order" { return "Compact Preview Item Order" }
+    if key == "shulkerboxtooltip.config.option.preview.compact_preview_order.tooltip" { return "How compact preview items should be ordered.\nStack Size: sort stacks by size, largest first.\nPreview Order: preserve the order of items as they appear in the container preview." }
+    if key == "shulkerboxtooltip.config.compact_preview_order.stack_size" { return "Stack Size" }
+    if key == "shulkerboxtooltip.config.compact_preview_order.preview_order" { return "Preview Order" }
+    if key == "shulkerboxtooltip.config.option.preview.default_max_row_size" { return "Maximum Row Size" }
+    if key == "shulkerboxtooltip.config.option.preview.default_max_row_size.tooltip" { return "The max number of items in a row\nMay not affect modded containers." }
+    if key == "shulkerboxtooltip.config.option.preview.enable" { return "Enable Preview" }
+    if key == "shulkerboxtooltip.config.option.preview.enable.tooltip" { return "Toggles the shulker box preview." }
+    if key == "shulkerboxtooltip.config.option.preview.generic_container_preview" { return "Generic Container Preview" }
+    if key == "shulkerboxtooltip.config.option.preview.generic_container_preview.tooltip" { return "If on, items with the container data component\nthat are not explicitly supported will still show a preview,\nas if they were a shulker box." }
+    if key == "shulkerboxtooltip.config.option.preview.position" { return "Window Position" }
+    if key == "shulkerboxtooltip.config.option.preview.position.tooltip" { return "The position of the preview window.\nInside:\n Inside the item's tooltip.\nOutside:\n Outside the item's tooltip, moves depending on the screen borders.\nOutside (top):\n Always at the top of the item's tooltip.\nOutside (bottom):\n Always at the bottom of the item's tooltip." }
+    if key == "shulkerboxtooltip.config.option.preview.server_integration" { return "Server Integration" }
+    if key == "shulkerboxtooltip.config.option.preview.server_integration.tooltip" { return "If on, the client will try to send packets to servers\nto allow extra preview information\nsuch as ender chest previews." }
+    if key == "shulkerboxtooltip.config.option.preview.short_item_counts" { return "Abbreviate large item counts" }
+    if key == "shulkerboxtooltip.config.option.preview.short_item_counts.tooltip" { return "If on, large item counts in compact previews will be shortened." }
+    if key == "shulkerboxtooltip.config.option.preview.swap_modes" { return "Swap Modes" }
+    if key == "shulkerboxtooltip.config.option.preview.swap_modes.tooltip" { return "Swaps the preview modes.\nIf true, pressing the preview key will show the full preview instead." }
+    if key == "shulkerboxtooltip.config.option.preview.theme" { return "Theme" }
+    if key == "shulkerboxtooltip.config.option.preview.theme.tooltip" { return "The theme to use for preview windows.\nShulkerBoxTooltip:\n ShulkerBoxTooltip's default look and feel.\nVanilla:\n Mimics the style of vanilla bundle previews." }
+    if key == "shulkerboxtooltip.config.option.preview.theme_bundle" { return "Theme (Bundle)" }
+    if key == "shulkerboxtooltip.config.option.preview.theme_bundle.tooltip" { return "The theme to use for bundle preview windows.\nVanilla:\n Fully disable ShulkerBoxTooltip's changes to bundles.\nVanilla+:\n Mimics vanilla theme, with enhancements like no size limit and preview locking.\nShulkerBoxTooltip:\n ShulkerBoxTooltip's custom look and feel." }
+    if key == "shulkerboxtooltip.config.option.server.client_integration" { return "Client Integration" }
+    if key == "shulkerboxtooltip.config.option.server.client_integration.prefix" { return "These options are for the servers to set. On multiplayer, changing these options from this menu will not affect the server's configuration." }
+    if key == "shulkerboxtooltip.config.option.server.client_integration.tooltip" { return "If on, the server will be able to provide extra information\nabout containers to the clients with the mod installed.\nDisabling this option will disable all of the options below." }
+    if key == "shulkerboxtooltip.config.option.server.ender_chest_sync_type" { return "Ender Chest Synchronization Type" }
+    if key == "shulkerboxtooltip.config.option.server.ender_chest_sync_type.tooltip" { return "Changes the way the ender chest content preview is synchronized.\nNone:\n No synchronization,\n prevents clients from seeing a preview of their ender chest.\nActive:\n Ender chest contents are synchronized when changed.\nPassive:\n Ender chest contents are synchronized\n when the client opens a preview." }
+    if key == "shulkerboxtooltip.config.option.tooltip.hide_shulker_box_lore" { return "Hide Shulker Box Lore" }
+    if key == "shulkerboxtooltip.config.option.tooltip.hide_shulker_box_lore.tooltip" { return "If on, the mod hides the custom text on shulker box tooltips.\nUse this option when a server-side preview datapack clashes with the mod." }
+    if key == "shulkerboxtooltip.config.option.tooltip.loot_table_info_type" { return "Loot Table Info Type" }
+    if key == "shulkerboxtooltip.config.option.tooltip.loot_table_info_type.tooltip" { return "Shows info about the current loot table of the item if present.\nVisible only when Tooltip Type is set to Modded.\nHide:\n No loot table info, default.\nSimple:\n Displays whether the stack uses a loot table.\nAdvanced:\n Shows the loot table used by the item." }
+    if key == "shulkerboxtooltip.config.option.tooltip.show_key_hints" { return "Show Key Hints" }
+    if key == "shulkerboxtooltip.config.option.tooltip.show_key_hints.tooltip" { return "Controls whether the key hints in the container's tooltip should be displayed." }
+    if key == "shulkerboxtooltip.config.option.tooltip.type" { return "Tooltip Type" }
+    if key == "shulkerboxtooltip.config.option.tooltip.type.tooltip" { return "The tooltip to use.\nVanilla:\n The vanilla tooltip (shows the first 5 items)\nModded:\n The mod's tooltip\nNone: No tooltip" }
+    if key == "shulkerboxtooltip.config.preview_position.inside" { return "Inside" }
+    if key == "shulkerboxtooltip.config.preview_position.outside" { return "Outside" }
+    if key == "shulkerboxtooltip.config.preview_position.outside_bottom" { return "Outside (bottom)" }
+    if key == "shulkerboxtooltip.config.preview_position.outside_top" { return "Outside (top)" }
+    if key == "shulkerboxtooltip.config.quit.confirm" { return "Quit & Discard Changes" }
+    if key == "shulkerboxtooltip.config.quit.confirm.title" { return "Changes Not Saved" }
+    if key == "shulkerboxtooltip.config.quit.confirm.warning" { return "Are you sure you want to quit editing the config? Changes will be lost!" }
+    if key == "shulkerboxtooltip.config.quit.unsaved" { return "Discard Changes" }
+    if key == "shulkerboxtooltip.config.reset_to_default.full" { return "Reset to default" }
+    if key == "shulkerboxtooltip.config.reset_to_default.small" { return "R" }
+    if key == "shulkerboxtooltip.config.restart_required" { return "One of your modifications requires a restart to take effect." }
+    if key == "shulkerboxtooltip.config.restart_required.title" { return "Restart Required" }
+    if key == "shulkerboxtooltip.config.save" { return "Save & Quit" }
+    if key == "shulkerboxtooltip.config.theme.shulkerboxtooltip" { return "ShulkerBoxTooltip" }
+    if key == "shulkerboxtooltip.config.theme.vanilla" { return "Vanilla" }
+    if key == "shulkerboxtooltip.config.theme.vanilla_plus" { return "Vanilla+" }
+    if key == "shulkerboxtooltip.config.title" { return "ShulkerBoxTooltip Configuration" }
+    if key == "shulkerboxtooltip.config.tooltip_type.mod" { return "Modded" }
+    if key == "shulkerboxtooltip.config.tooltip_type.none" { return "None" }
+    if key == "shulkerboxtooltip.config.tooltip_type.vanilla" { return "Vanilla" }
+    if key == "shulkerboxtooltip.config.undo.full" { return "Undo change" }
+    if key == "shulkerboxtooltip.config.undo.small" { return "U" }
+    if key == "shulkerboxtooltip.config.validator.greater_than_zero" { return "Must be greater than zero" }
+    if key == "shulkerboxtooltip.config.validator.invalid_color" { return "Invalid color code" }
+    if key == "shulkerboxtooltip.config.validator.multiple_errors" { return "Multiple errors" }
+    if key == "shulkerboxtooltip.hint.compact" { return "view contents" }
+    if key == "shulkerboxtooltip.hint.full" { return "view full contents" }
+    if key == "shulkerboxtooltip.hint.lock" { return "lock tooltip" }
+    if key == "shulkerboxtooltip.hint.loot_table" { return "Has loot table" }
+    if key == "shulkerboxtooltip.hint.loot_table.advanced" { return "Loot Table" }
+    if key == "shulkerboxtooltip.hint.sorted" { return "view sorted contents" }
+    key.clone()
+}

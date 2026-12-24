@@ -1,0 +1,353 @@
+namespace shulkerboxtooltip
+
+// GLFW-compatible keyboard binding helpers matching upstream `impl/util/Key.java`
+// (`key.keyboard.*` translation keys, defaults, display names, and live polling).
+// Upstream intentionally stores these in its own Controls config tab and queries
+// key-down state directly so Shift/Alt/Ctrl never conflict with vanilla Sneak,
+// Sprint, or inventory shortcuts.
+
+/// Sentinel GLFW key code representing an unbound key (`key.keyboard.unknown`).
+pub const KEY_UNBOUND: u32 = 0u32
+
+/// Default preview key: Left Shift (`key.keyboard.left.shift`, GLFW `340`).
+pub const DEFAULT_PREVIEW_KEY: u32 = marrow.KEY_LEFT_SHIFT
+
+/// Default full preview key: Left Alt (`key.keyboard.left.alt`, GLFW `342`).
+pub const DEFAULT_FULL_PREVIEW_KEY: u32 = marrow.KEY_LEFT_ALT
+
+/// Default lock tooltip key: Left Control (`key.keyboard.left.control`, GLFW `341`).
+pub const DEFAULT_LOCK_TOOLTIP_KEY: u32 = marrow.KEY_LEFT_CONTROL
+
+/// GLFW key code for Right Alt (`346`).
+pub const KEY_RIGHT_ALT: u32 = 346u32
+
+/// GLFW key code for Left Super (`343`).
+pub const KEY_LEFT_SUPER: u32 = 343u32
+
+/// GLFW key code for Right Super (`347`).
+pub const KEY_RIGHT_SUPER: u32 = 347u32
+
+/// Returns `true` when `code` represents an unbound key.
+@budget(max_heap_allocs: 0)
+pub fn key_is_unbound(code: u32) -> bool {
+    code == KEY_UNBOUND || code >= 512u32
+}
+
+/// Returns `true` when `code` is currently held according to `marrow.Input`.
+pub fn is_key_pressed(code: u32) -> bool needs { marrow.Input } {
+    if key_is_unbound(code) {
+        return false
+    }
+    marrow.Input.key_down(code)
+}
+
+/// Converts a GLFW key code to its Minecraft `key.keyboard.*` translation key.
+pub fn key_to_translation_key(code: u32) -> str {
+    if code >= 65u32 && code <= 90u32 {
+        let ch: [u8; 1] = [(code + 32u32).to_u8()]
+        let s: str = std.text.from_utf8_slice(ch) ?? "unknown"
+        return "key.keyboard.${s}"
+    }
+    if code >= 48u32 && code <= 57u32 {
+        let ch: [u8; 1] = [code.to_u8()]
+        let s: str = std.text.from_utf8_slice(ch) ?? "unknown"
+        return "key.keyboard.${s}"
+    }
+    if code >= 290u32 && code <= 314u32 {
+        let n: u32 = code - 289u32
+        return "key.keyboard.f${n}"
+    }
+    if code >= 320u32 && code <= 329u32 {
+        let n: u32 = code - 320u32
+        return "key.keyboard.keypad.${n}"
+    }
+    match code {
+        32u32 => "key.keyboard.space",
+        39u32 => "key.keyboard.apostrophe",
+        44u32 => "key.keyboard.comma",
+        45u32 => "key.keyboard.minus",
+        46u32 => "key.keyboard.period",
+        47u32 => "key.keyboard.slash",
+        59u32 => "key.keyboard.semicolon",
+        61u32 => "key.keyboard.equal",
+        91u32 => "key.keyboard.left.bracket",
+        92u32 => "key.keyboard.backslash",
+        93u32 => "key.keyboard.right.bracket",
+        96u32 => "key.keyboard.grave.accent",
+        256u32 => "key.keyboard.escape",
+        257u32 => "key.keyboard.enter",
+        258u32 => "key.keyboard.tab",
+        259u32 => "key.keyboard.backspace",
+        260u32 => "key.keyboard.insert",
+        261u32 => "key.keyboard.delete",
+        262u32 => "key.keyboard.right",
+        263u32 => "key.keyboard.left",
+        264u32 => "key.keyboard.down",
+        265u32 => "key.keyboard.up",
+        266u32 => "key.keyboard.page.up",
+        267u32 => "key.keyboard.page.down",
+        268u32 => "key.keyboard.home",
+        269u32 => "key.keyboard.end",
+        280u32 => "key.keyboard.caps.lock",
+        281u32 => "key.keyboard.scroll.lock",
+        282u32 => "key.keyboard.num.lock",
+        283u32 => "key.keyboard.print.screen",
+        284u32 => "key.keyboard.pause",
+        330u32 => "key.keyboard.keypad.decimal",
+        331u32 => "key.keyboard.keypad.divide",
+        332u32 => "key.keyboard.keypad.multiply",
+        333u32 => "key.keyboard.keypad.subtract",
+        334u32 => "key.keyboard.keypad.add",
+        335u32 => "key.keyboard.keypad.enter",
+        336u32 => "key.keyboard.keypad.equal",
+        340u32 => "key.keyboard.left.shift",
+        341u32 => "key.keyboard.left.control",
+        342u32 => "key.keyboard.left.alt",
+        343u32 => "key.keyboard.left.win",
+        344u32 => "key.keyboard.right.shift",
+        345u32 => "key.keyboard.right.control",
+        346u32 => "key.keyboard.right.alt",
+        347u32 => "key.keyboard.right.win",
+        348u32 => "key.keyboard.menu",
+        _ => "key.keyboard.unknown",
+    }
+}
+
+/// Parses a Minecraft `key.keyboard.*` translation key into a GLFW key code.
+/// Returns `KEY_UNBOUND` (`0`) for unknown or malformed names, matching upstream `Key.fromTranslationKey`.
+pub fn key_from_translation_key(raw: str) -> u32 {
+    let s: str = raw.trim()
+    let prefix: str = "key.keyboard."
+    if !s.starts_with(prefix) {
+        return KEY_UNBOUND
+    }
+    let b: [u8] = s
+    let tail_b: [u8] = b[prefix.len()..b.len()]
+    let tail: str = std.text.from_utf8_slice(tail_b) ?? ""
+    if tail.len() == 1u64 {
+        let c: u8 = tail_b[0u64]
+        if c >= 97u8 && c <= 122u8 {
+            return (c - 32u8).to_u32()
+        }
+        if c >= 65u8 && c <= 90u8 {
+            return c.to_u32()
+        }
+        if c >= 48u8 && c <= 57u8 {
+            return c.to_u32()
+        }
+    }
+    if tail.starts_with("f") && tail.len() >= 2u64 && tail.len() <= 3u64 {
+        let num_s: str = std.text.from_utf8_slice(tail_b[1u64..tail_b.len()]) ?? ""
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(num_s)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(n) {
+            if n >= 1u64 && n <= 25u64 {
+                return (289u64 + n).to_u32()
+            }
+        }
+    }
+    if tail.starts_with("keypad.") && tail.len() == 8u64 {
+        let c: u8 = tail_b[7u64]
+        if c >= 48u8 && c <= 57u8 {
+            return 320u32 + (c - 48u8).to_u32()
+        }
+    }
+    if tail == "left.shift" { return 340u32 }
+    if tail == "left.control" { return 341u32 }
+    if tail == "left.alt" { return 342u32 }
+    if tail == "left.win" { return 343u32 }
+    if tail == "right.shift" { return 344u32 }
+    if tail == "right.control" { return 345u32 }
+    if tail == "right.alt" { return 346u32 }
+    if tail == "right.win" { return 347u32 }
+    if tail == "menu" { return 348u32 }
+    if tail == "space" { return 32u32 }
+    if tail == "apostrophe" { return 39u32 }
+    if tail == "comma" { return 44u32 }
+    if tail == "minus" { return 45u32 }
+    if tail == "period" { return 46u32 }
+    if tail == "slash" { return 47u32 }
+    if tail == "semicolon" { return 59u32 }
+    if tail == "equal" { return 61u32 }
+    if tail == "left.bracket" { return 91u32 }
+    if tail == "backslash" { return 92u32 }
+    if tail == "right.bracket" { return 93u32 }
+    if tail == "grave.accent" { return 96u32 }
+    if tail == "escape" { return 256u32 }
+    if tail == "enter" { return 257u32 }
+    if tail == "tab" { return 258u32 }
+    if tail == "backspace" { return 259u32 }
+    if tail == "insert" { return 260u32 }
+    if tail == "delete" { return 261u32 }
+    if tail == "right" { return 262u32 }
+    if tail == "left" { return 263u32 }
+    if tail == "down" { return 264u32 }
+    if tail == "up" { return 265u32 }
+    if tail == "page.up" { return 266u32 }
+    if tail == "page.down" { return 267u32 }
+    if tail == "home" { return 268u32 }
+    if tail == "end" { return 269u32 }
+    if tail == "caps.lock" { return 280u32 }
+    if tail == "scroll.lock" { return 281u32 }
+    if tail == "num.lock" { return 282u32 }
+    if tail == "print.screen" { return 283u32 }
+    if tail == "pause" { return 284u32 }
+    if tail == "keypad.decimal" { return 330u32 }
+    if tail == "keypad.divide" { return 331u32 }
+    if tail == "keypad.multiply" { return 332u32 }
+    if tail == "keypad.subtract" { return 333u32 }
+    if tail == "keypad.add" { return 334u32 }
+    if tail == "keypad.enter" { return 335u32 }
+    if tail == "keypad.equal" { return 336u32 }
+    KEY_UNBOUND
+}
+
+/// Returns a concise English display name for a GLFW key code (matching vanilla `InputConstants`).
+pub fn key_display_name(code: u32) -> str {
+    if key_is_unbound(code) {
+        return "Not Bound"
+    }
+    if code >= 65u32 && code <= 90u32 {
+        let ch: [u8; 1] = [code.to_u8()]
+        return std.text.from_utf8_slice(ch) ?? "Not Bound"
+    }
+    if code >= 48u32 && code <= 57u32 {
+        let ch: [u8; 1] = [code.to_u8()]
+        return std.text.from_utf8_slice(ch) ?? "Not Bound"
+    }
+    if code >= 290u32 && code <= 314u32 {
+        let n: u32 = code - 289u32
+        return "F${n}"
+    }
+    if code >= 320u32 && code <= 329u32 {
+        let n: u32 = code - 320u32
+        return "Keypad ${n}"
+    }
+    match code {
+        32u32 => "Space",
+        39u32 => "'",
+        44u32 => ",",
+        45u32 => "-",
+        46u32 => ".",
+        47u32 => "/",
+        59u32 => ";",
+        61u32 => "=",
+        91u32 => "[",
+        92u32 => "\\",
+        93u32 => "]",
+        96u32 => "`",
+        256u32 => "Escape",
+        257u32 => "Enter",
+        258u32 => "Tab",
+        259u32 => "Backspace",
+        260u32 => "Insert",
+        261u32 => "Delete",
+        262u32 => "Right Arrow",
+        263u32 => "Left Arrow",
+        264u32 => "Down Arrow",
+        265u32 => "Up Arrow",
+        266u32 => "Page Up",
+        267u32 => "Page Down",
+        268u32 => "Home",
+        269u32 => "End",
+        280u32 => "Caps Lock",
+        281u32 => "Scroll Lock",
+        282u32 => "Num Lock",
+        283u32 => "Print Screen",
+        284u32 => "Pause",
+        330u32 => "Keypad .",
+        331u32 => "Keypad /",
+        332u32 => "Keypad *",
+        333u32 => "Keypad -",
+        334u32 => "Keypad +",
+        335u32 => "Keypad Enter",
+        336u32 => "Keypad =",
+        340u32 => "Left Shift",
+        341u32 => "Left Control",
+        342u32 => "Left Alt",
+        343u32 => "Left Win",
+        344u32 => "Right Shift",
+        345u32 => "Right Control",
+        346u32 => "Right Alt",
+        347u32 => "Right Win",
+        348u32 => "Menu",
+        _ => "Not Bound",
+    }
+}
+
+/// Scans bindable GLFW keys and returns the first key just pressed on this frame,
+/// checking `Escape` first so rebind-cancel always takes precedence.
+pub fn poll_first_just_pressed_key() -> Option<u32> needs { marrow.Input } {
+    if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+        return .Some(marrow.KEY_ESCAPE)
+    }
+    // Modifiers first (most common preview bindings).
+    let k: u32 = 340u32
+    while k <= 348u32 {
+        if marrow.Input.key_just_pressed(k) {
+            return .Some(k)
+        }
+        k += 1u32
+    }
+    // Letters A..Z.
+    k = 65u32
+    while k <= 90u32 {
+        if marrow.Input.key_just_pressed(k) {
+            return .Some(k)
+        }
+        k += 1u32
+    }
+    // Digits 0..9.
+    k = 48u32
+    while k <= 57u32 {
+        if marrow.Input.key_just_pressed(k) {
+            return .Some(k)
+        }
+        k += 1u32
+    }
+    // Function keys F1..F25.
+    k = 290u32
+    while k <= 314u32 {
+        if marrow.Input.key_just_pressed(k) {
+            return .Some(k)
+        }
+        k += 1u32
+    }
+    // Navigation & editing keys.
+    k = 257u32
+    while k <= 269u32 {
+        if marrow.Input.key_just_pressed(k) {
+            return .Some(k)
+        }
+        k += 1u32
+    }
+    k = 280u32
+    while k <= 284u32 {
+        if marrow.Input.key_just_pressed(k) {
+            return .Some(k)
+        }
+        k += 1u32
+    }
+    // Keypad 0..9 and operators.
+    k = 320u32
+    while k <= 336u32 {
+        if marrow.Input.key_just_pressed(k) {
+            return .Some(k)
+        }
+        k += 1u32
+    }
+    // Printable punctuation and space.
+    let punct: [u32; 12] = [32u32, 39u32, 44u32, 45u32, 46u32, 47u32, 59u32, 61u32, 91u32, 92u32, 93u32, 96u32]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if marrow.Input.key_just_pressed(punct[i]) {
+            return .Some(punct[i])
+        }
+        i += 1u64
+    }
+    .None
+}

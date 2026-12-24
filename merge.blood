@@ -1,0 +1,298 @@
+namespace shulkerboxtooltip
+
+// Zero-allocation compact inventory merging, sorting, and bundle scroll-wheel
+// selection mapping (matches upstream `MergedItemStack`, `ItemKey`,
+// `CompactPreviewOrder`, and `BundleMouseActionsMixin`).
+
+/// One compacted stack aggregating one or more original container slots (`0..256`).
+@derive(Copy, Eq)
+pub struct MergedStack {
+    /// Representative display stack with aggregated `count`.
+    pub item: PreviewItem
+    /// Lowest original slot index contributing to this merged stack.
+    pub first_slot: u16
+    /// 256-bit bitmap of original container slot indices merged into this entry.
+    pub slot_mask: [u64; 4]
+}
+
+/// Returns an empty `MergedStack`.
+@budget(max_heap_allocs: 0)
+pub fn merged_stack_empty() -> MergedStack {
+    MergedStack {
+        item: preview_item_empty(0u16)
+        first_slot: 0xFFFFu16
+        slot_mask: [0u64; 4]
+    }
+}
+
+/// Returns `true` when `m` includes original container slot `slot` (`0..256`).
+@budget(max_heap_allocs: 0)
+pub fn merged_has_slot(m: MergedStack, slot: u32) -> bool {
+    if slot >= MAX_PREVIEW_SLOTS {
+        return false
+    }
+    let word: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    (m.slot_mask[word] & bit) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrg_set_slot(mut m: MergedStack, slot: u32) {
+    if slot >= MAX_PREVIEW_SLOTS {
+        return
+    }
+    let word: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    m.slot_mask[word] = m.slot_mask[word] | bit
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrg_keys_match(a: PreviewItem, b: PreviewItem, strategy: ItemStackMergingStrategy) -> bool {
+    if a.item_hash != b.item_hash {
+        return false
+    }
+    if strategy != .Separate {
+        return true
+    }
+    // Separate mode matches exact component patch identity (meta_id) and damage/flags.
+    a.meta_id == b.meta_id
+        && a.damage == b.damage
+        && a.max_damage == b.max_damage
+        && a.flags == b.flags
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrg_comes_before(a: MergedStack, b: MergedStack, order: CompactPreviewOrder) -> bool {
+    match order {
+        .StackSize => {
+            if a.item.count != b.item.count {
+                a.item.count > b.item.count
+            } else {
+                a.first_slot < b.first_slot
+            }
+        },
+        .PreviewOrder => a.first_slot < b.first_slot,
+    }
+}
+
+/// Counts non-empty stacks in `items` (bounded to `MAX_PREVIEW_SLOTS`).
+@budget(max_heap_allocs: 0)
+pub fn count_non_empty_items(items: [PreviewItem]) -> u32 {
+    let n: u64 = if items.len() > MAX_PREVIEW_SLOTS.to_u64() { MAX_PREVIEW_SLOTS.to_u64() } else { items.len() }
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        if !preview_item_is_empty(items[i]) {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Returns the highest slot index containing a non-empty stack, or `-1` if empty.
+@budget(max_heap_allocs: 0)
+pub fn find_last_non_empty_slot(items: [PreviewItem], max_slots: u32) -> i32 {
+    let cap: u32 = if max_slots > MAX_PREVIEW_SLOTS { MAX_PREVIEW_SLOTS } else { max_slots }
+    let best: i32 = -1i32
+    let i: u64 = 0u64
+    while i < items.len() {
+        let it: PreviewItem = items[i]
+        if !preview_item_is_empty(it) && it.slot.to_u32() < cap {
+            let si: i32 = it.slot.to_i32()
+            if si > best {
+                best = si
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Merges `items` into the caller-provided `out` slice with zero heap allocations.
+/// Ignores empty items and items whose `slot >= min(max_slots, MAX_PREVIEW_SLOTS)`.
+/// Returns the number of populated `MergedStack` entries in `out[0..len]`.
+@budget(max_heap_allocs: 0)
+pub fn merge_inventory_into(
+    items: [PreviewItem],
+    max_slots: u32,
+    strategy: ItemStackMergingStrategy,
+    order: CompactPreviewOrder,
+    mut out: [MergedStack],
+) -> u64 {
+    let slot_cap: u32 = if max_slots > MAX_PREVIEW_SLOTS { MAX_PREVIEW_SLOTS } else { max_slots }
+    let out_cap: u64 = out.len()
+    if slot_cap == 0u32 || out_cap == 0u64 || items.len() == 0u64 {
+        return 0u64
+    }
+    let used: u64 = 0u64
+    let i: u64 = 0u64
+    while i < items.len() {
+        let s: PreviewItem = items[i]
+        let slot_u32: u32 = s.slot.to_u32()
+        if !preview_item_is_empty(s) && slot_u32 < slot_cap {
+            let found: u64 = used
+            let j: u64 = 0u64
+            while j < used {
+                if mrg_keys_match(out[j].item, s, strategy) {
+                    found = j
+                    break
+                }
+                j += 1u64
+            }
+            if found < used {
+                let cur: MergedStack = out[found]
+                let new_count: i64 = sat_add_count(cur.item.count, s.count)
+                // If an earlier slot arrived out of order, keep the true lowest-slot representative for FirstItem.
+                if s.slot < cur.first_slot {
+                    cur.first_slot = s.slot
+                    if strategy == .FirstItem {
+                        cur.item = s
+                    }
+                }
+                cur.item.count = new_count
+                mrg_set_slot(mut cur, slot_u32)
+                out[found] = cur
+            } else if used < out_cap {
+                let rep: PreviewItem = if strategy == .Ignore {
+                    preview_item_without_components(s)
+                } else {
+                    s
+                }
+                let entry: MergedStack = MergedStack {
+                    item: rep
+                    first_slot: s.slot
+                    slot_mask: [0u64; 4]
+                }
+                mrg_set_slot(mut entry, slot_u32)
+                out[used] = entry
+                used += 1u64
+            }
+        }
+        i += 1u64
+    }
+    // Deterministic in-place insertion sort (n <= 256, typically <= 27, zero allocs).
+    let k: u64 = 1u64
+    while k < used {
+        let key: MergedStack = out[k]
+        let pos: u64 = k
+        while pos > 0u64 && mrg_comes_before(key, out[pos - 1u64], order) {
+            out[pos] = out[pos - 1u64]
+            pos -= 1u64
+        }
+        out[pos] = key
+        k += 1u64
+    }
+    used
+}
+
+/// Allocating convenience wrapper around `merge_inventory_into`.
+pub fn merge_inventory(
+    items: [PreviewItem],
+    max_slots: u32,
+    strategy: ItemStackMergingStrategy,
+    order: CompactPreviewOrder,
+) -> Vec<MergedStack> {
+    let cap: u64 = if max_slots > MAX_PREVIEW_SLOTS { MAX_PREVIEW_SLOTS.to_u64() } else { max_slots.to_u64() }
+    if cap == 0u64 || items.len() == 0u64 {
+        return Vec.new<MergedStack>()
+    }
+    let buf: Vec<MergedStack> = Vec.filled<MergedStack>(cap, merged_stack_empty())
+    let n: u64 = merge_inventory_into(items, max_slots, strategy, order, mut buf.view_of_mut())
+    buf.slice(0u64, n)
+}
+
+/// Finds the compact-slot index containing original `selected_slot`, or `-1` when absent.
+@budget(max_heap_allocs: 0)
+pub fn find_compact_selected_slot(merged: [MergedStack], selected_slot: i32) -> i32 {
+    if selected_slot < 0i32 {
+        return -1i32
+    }
+    let target: u32 = selected_slot.to_u32()
+    let i: u64 = 0u64
+    while i < merged.len() {
+        if merged_has_slot(merged[i], target) {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+/// Matches vanilla `ScrollWheelHandler.getNextScrollWheelSelection(wheel, current, limit)`.
+@budget(max_heap_allocs: 0)
+pub fn scroll_wheel_next(wheel_delta: f64, current: i32, limit: i32) -> i32 {
+    if limit <= 0i32 {
+        return -1i32
+    }
+    let step: i32 = if wheel_delta > 0.0f64 {
+        1i32
+    } else if wheel_delta < 0.0f64 {
+        -1i32
+    } else {
+        0i32
+    }
+    let next: i32 = current - step
+    while next < 0i32 {
+        next += limit
+    }
+    while next >= limit {
+        next -= limit
+    }
+    next
+}
+
+/// Computes the next real bundle slot index when scrolling over an enhanced bundle preview.
+/// Matches upstream `BundleMouseActionsMixin.getNextScrollWheelSelectionInPreview`:
+/// in `Full` mode it cycles across all `0..limit` items (bypassing vanilla's 12-item cap);
+/// in `Compact` mode it walks the sorted compact-preview order without gaps.
+@budget(max_heap_allocs: 0)
+pub fn next_bundle_scroll_selection(
+    merged: [MergedStack],
+    preview_type: PreviewType,
+    wheel_delta: f64,
+    current_selected: i32,
+    bundle_size: u32,
+) -> i32 {
+    let limit: u32 = if bundle_size > BUNDLE_MAX_SLOTS { BUNDLE_MAX_SLOTS } else { bundle_size }
+    if limit == 0u32 {
+        return -1i32
+    }
+    if preview_type != .Compact {
+        return scroll_wheel_next(wheel_delta, current_selected, limit.to_i32())
+    }
+    let v2r: [u16; 64] = [0u16; 64]
+    let vcount: u32 = 0u32
+    let mi: u64 = 0u64
+    while mi < merged.len() {
+        let m: MergedStack = merged[mi]
+        let s: u32 = 0u32
+        while s < limit && vcount < BUNDLE_MAX_SLOTS {
+            if merged_has_slot(m, s) {
+                v2r[vcount.to_u64()] = s.to_u16()
+                vcount += 1u32
+            }
+            s += 1u32
+        }
+        mi += 1u64
+    }
+    if vcount == 0u32 {
+        return -1i32
+    }
+    let next_v: i32 = 0i32
+    if current_selected >= 0i32 && current_selected < vcount.to_i32() {
+        let cur_v: i32 = -1i32
+        let vi: u32 = 0u32
+        while vi < vcount {
+            if v2r[vi.to_u64()].to_i32() == current_selected {
+                cur_v = vi.to_i32()
+                break
+            }
+            vi += 1u32
+        }
+        if cur_v >= 0i32 {
+            next_v = scroll_wheel_next(wheel_delta, cur_v, vcount.to_i32())
+        }
+    }
+    v2r[next_v.to_u64()].to_i32()
+}

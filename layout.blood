@@ -1,0 +1,534 @@
+namespace shulkerboxtooltip
+
+// Zero-allocation preview window geometry, positioning, screen-edge clamping,
+// slot hit-testing, and `SlotTooltipLock` state machine.
+// Matches upstream `ModPreviewRenderer`, `VanillaPreviewRenderer`,
+// `PreviewClientTooltipComponent`, and `SlotTooltipLock`, while also clamping
+// horizontal and vertical edges strictly inside `[0, screen_w] x [0, screen_h]`.
+
+/// Sentinel coordinate indicating an uncaptured tooltip origin or unlocked anchor.
+pub const COORD_UNSET: i32 = -2_147_483_648i32
+
+/// Horizontal gap in GUI pixels when an `OUTSIDE*` preview flips to the side of a tooltip.
+pub const OUTSIDE_SIDE_GAP: i32 = 24i32
+
+/// Computed dimensions and slot-grid parameters for a preview window.
+@derive(Copy, Eq)
+pub struct PreviewMetrics {
+    /// Active visual theme.
+    pub theme: Theme
+    /// Active preview mode.
+    pub preview_type: PreviewType
+    /// Number of logical slots represented (`>= 1` when visible, `0` when empty).
+    pub inv_size: u32
+    /// Number of columns in the rendered grid.
+    pub cols: u32
+    /// Number of rows in the rendered grid.
+    pub rows: u32
+    /// Effective row stride used for slot indexing (`slot % row_stride`).
+    pub row_stride: u32
+    /// Slot cell width in GUI pixels (`18` for mod theme, `24` for vanilla theme).
+    pub slot_w: i32
+    /// Slot cell height in GUI pixels (`18` for mod theme, `24` for vanilla theme).
+    pub slot_h: i32
+    /// X offset from preview origin to slot 0 (`8` for mod theme, `0` for vanilla theme).
+    pub slot_x_off: i32
+    /// Y offset from preview origin to slot 0 (`8` for mod theme, `0` for vanilla theme).
+    pub slot_y_off: i32
+    /// Total preview width in GUI pixels.
+    pub width: i32
+    /// Total preview height in GUI pixels.
+    pub height: i32
+    /// Horizontal offset applied when placed outside above/below the tooltip.
+    pub outside_x_off: i32
+    /// Vertical gap applied when placed outside above/below the tooltip.
+    pub outside_y_off: i32
+    /// Highest non-empty slot index in full mode (`-1` when empty).
+    pub last_non_empty_slot: i32
+}
+
+/// Final resolved screen-space placement of a preview window.
+@derive(Copy, Eq)
+pub struct PreviewPlacement {
+    /// Left edge X of the preview window in logical GUI pixels.
+    pub x: i32
+    /// Top edge Y of the preview window in logical GUI pixels.
+    pub y: i32
+    /// Available horizontal span used for centering (vanilla theme) and selected-item tooltip.
+    pub viewport_w: i32
+    /// Preview height in logical GUI pixels.
+    pub viewport_h: i32
+    /// Effective tooltip top-left X (updated when flipped to the side).
+    pub tooltip_top_x: i32
+    /// Effective tooltip top-left Y (updated when flipped to the side).
+    pub tooltip_top_y: i32
+    /// Resolved placement mode after auto-flip / fallback.
+    pub resolved_position: PreviewPosition
+    /// Whether the preview was moved beside the tooltip to avoid vertical clipping.
+    pub placed_on_side: bool
+}
+
+/// Integer GUI-space rectangle used for keyboard-navigation tooltip locking.
+@derive(Copy, Eq)
+pub struct IntRect {
+    /// Left X in GUI pixels.
+    pub x: i32
+    /// Top Y in GUI pixels.
+    pub y: i32
+    /// Width in GUI pixels.
+    pub w: i32
+    /// Height in GUI pixels.
+    pub h: i32
+}
+
+/// State machine implementing upstream `SlotTooltipLock` (hold key to pin tooltip).
+@derive(Copy, Eq)
+pub struct SlotLockState {
+    /// Whether a slot tooltip is currently locked.
+    pub locked: bool
+    /// Open container menu ID owning the locked slot.
+    pub container_id: i32
+    /// Zero-based slot index inside the open container menu.
+    pub slot_index: u32
+    /// Item hash of the locked stack (used to detect slot swaps).
+    pub item_hash: u64
+    /// Component `meta_id` of the locked stack.
+    pub meta_id: u32
+    /// Frozen mouse X anchor (`COORD_UNSET` when locked via keyboard focus).
+    pub mouse_lock_x: i32
+    /// Frozen mouse Y anchor (`COORD_UNSET` when locked via keyboard focus).
+    pub mouse_lock_y: i32
+    /// Whether `keyboard_rect` is active instead of `(mouse_lock_x, mouse_lock_y)`.
+    pub is_keyboard_lock: bool
+    /// Focused slot widget rectangle when locked via keyboard navigation.
+    pub keyboard_rect: IntRect
+}
+
+/// Returns an unlocked `SlotLockState`.
+@budget(max_heap_allocs: 0)
+pub fn SlotLockState.new() -> SlotLockState {
+    SlotLockState {
+        locked: false
+        container_id: 0i32
+        slot_index: 0u32
+        item_hash: 0u64
+        meta_id: 0u32
+        mouse_lock_x: COORD_UNSET
+        mouse_lock_y: COORD_UNSET
+        is_keyboard_lock: false
+        keyboard_rect: IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+    }
+}
+
+/// Clears any active tooltip lock.
+@budget(max_heap_allocs: 0)
+pub fn slot_lock_reset(mut lock: SlotLockState) {
+    lock.locked = false
+    lock.container_id = 0i32
+    lock.slot_index = 0u32
+    lock.item_hash = 0u64
+    lock.meta_id = 0u32
+    lock.mouse_lock_x = COORD_UNSET
+    lock.mouse_lock_y = COORD_UNSET
+    lock.is_keyboard_lock = false
+    lock.keyboard_rect = IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+}
+
+/// Returns `true` when `lock` is currently held by `(container_id, slot_index)`.
+@budget(max_heap_allocs: 0)
+pub fn slot_lock_is_owned_by(lock: SlotLockState, container_id: i32, slot_index: u32) -> bool {
+    lock.locked && lock.container_id == container_id && lock.slot_index == slot_index
+}
+
+/// Updates `lock` for one candidate slot tooltip and returns `true` if that slot's
+/// tooltip should be allowed to render (matches upstream `SlotTooltipLock.update`).
+@budget(max_heap_allocs: 0)
+pub fn slot_lock_update(
+    mut lock: SlotLockState,
+    lock_key_pressed: bool,
+    container_id: i32,
+    slot_index: u32,
+    item_hash: u64,
+    meta_id: u32,
+    preview_available: bool,
+    mouse_x: i32,
+    mouse_y: i32,
+    keyboard_nav: bool,
+    slot_rect: IntRect,
+) -> bool {
+    if !lock_key_pressed {
+        slot_lock_reset(mut lock)
+        return true
+    }
+    if lock.locked && lock.container_id != container_id {
+        slot_lock_reset(mut lock)
+    }
+    if !lock.locked && preview_available {
+        lock.locked = true
+        lock.container_id = container_id
+        lock.slot_index = slot_index
+        lock.item_hash = item_hash
+        lock.meta_id = meta_id
+        if keyboard_nav {
+            lock.is_keyboard_lock = true
+            lock.keyboard_rect = slot_rect
+            lock.mouse_lock_x = COORD_UNSET
+            lock.mouse_lock_y = COORD_UNSET
+        } else {
+            lock.is_keyboard_lock = false
+            lock.mouse_lock_x = mouse_x
+            lock.mouse_lock_y = mouse_y
+            lock.keyboard_rect = IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        }
+    }
+    if !lock.locked {
+        return true
+    }
+    if lock.slot_index != slot_index {
+        return false
+    }
+    if !preview_available {
+        slot_lock_reset(mut lock)
+        return true
+    }
+    lock.item_hash = item_hash
+    lock.meta_id = meta_id
+    true
+}
+
+/// Resolves effective `(full_row_size, compact_row_size)` following upstream `BasePreviewRenderer.setPreview`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_row_sizes(provider_row: i32, provider_compact_row: i32, cfg_default_row: i32) -> (u32, u32) {
+    let compact: i32 = if provider_compact_row > 0i32 {
+        provider_compact_row
+    } else if cfg_default_row > 0i32 {
+        cfg_default_row
+    } else {
+        9i32
+    }
+    let full: i32 = if provider_row > 0i32 { provider_row } else { compact }
+    let cap: i32 = MAX_ROW_SIZE_CAP.to_i32()
+    (clamp_i32(full, 1i32, cap).to_u32(), clamp_i32(compact, 1i32, cap).to_u32())
+}
+
+/// Computes `PreviewMetrics` for either `Theme.ShulkerBoxTooltip` or `Theme.Vanilla`.
+@budget(max_heap_allocs: 0)
+pub fn compute_preview_metrics(
+    theme_mode: Theme,
+    preview_type: PreviewType,
+    compact_count: u32,
+    inv_max_size: u32,
+    last_non_empty_slot: i32,
+    full_row_size: u32,
+    compact_row_size: u32,
+) -> PreviewMetrics {
+    let base_row: u32 = clamp_u32(
+        if preview_type == .Compact { compact_row_size } else { full_row_size },
+        1u32,
+        MAX_ROW_SIZE_CAP,
+    )
+    let clamped_max: u32 = if inv_max_size > MAX_PREVIEW_SLOTS { MAX_PREVIEW_SLOTS } else { inv_max_size }
+    let clamped_compact: u32 = if compact_count > MAX_PREVIEW_SLOTS { MAX_PREVIEW_SLOTS } else { compact_count }
+
+    match theme_mode {
+        .ShulkerBoxTooltip => {
+            let inv_size: u32 = if preview_type == .Compact {
+                if clamped_compact == 0u32 { 1u32 } else { clamped_compact }
+            } else {
+                clamped_max
+            }
+            if inv_size == 0u32 || preview_type == .NoPreview {
+                return PreviewMetrics {
+                    theme: theme_mode
+                    preview_type
+                    inv_size: 0u32
+                    cols: 0u32
+                    rows: 0u32
+                    row_stride: base_row
+                    slot_w: 18i32
+                    slot_h: 18i32
+                    slot_x_off: 8i32
+                    slot_y_off: 8i32
+                    width: 0i32
+                    height: 0i32
+                    outside_x_off: -4i32
+                    outside_y_off: 4i32
+                    last_non_empty_slot
+                }
+            }
+            let cols: u32 = if base_row < inv_size { base_row } else { inv_size }
+            let rows: u32 = (inv_size + base_row - 1u32) / base_row
+            PreviewMetrics {
+                theme: theme_mode
+                preview_type
+                inv_size
+                cols
+                rows
+                row_stride: base_row
+                slot_w: 18i32
+                slot_h: 18i32
+                slot_x_off: 8i32
+                slot_y_off: 8i32
+                width: 14i32 + cols.to_i32() * 18i32
+                height: 14i32 + rows.to_i32() * 18i32
+                outside_x_off: -4i32
+                outside_y_off: 4i32
+                last_non_empty_slot
+            }
+        },
+        .Vanilla => {
+            let inv_size: u32 = if preview_type == .Compact {
+                if clamped_compact == 0u32 { 1u32 } else { clamped_compact }
+            } else if last_non_empty_slot >= 0i32 {
+                let raw: u32 = (last_non_empty_slot + 1i32).to_u32()
+                if raw > clamped_max && clamped_max > 0u32 { clamped_max } else { raw }
+            } else {
+                0u32
+            }
+            if inv_size == 0u32 || preview_type == .NoPreview {
+                return PreviewMetrics {
+                    theme: theme_mode
+                    preview_type
+                    inv_size: 0u32
+                    cols: 0u32
+                    rows: 0u32
+                    row_stride: 1u32
+                    slot_w: 24i32
+                    slot_h: 24i32
+                    slot_x_off: 0i32
+                    slot_y_off: 0i32
+                    width: 0i32
+                    height: 0i32
+                    outside_x_off: 0i32
+                    outside_y_off: 8i32
+                    last_non_empty_slot
+                }
+            }
+            let cols: u32 = if base_row < inv_size { base_row } else { inv_size }
+            let rows: u32 = (inv_size + cols - 1u32) / cols
+            PreviewMetrics {
+                theme: theme_mode
+                preview_type
+                inv_size
+                cols
+                rows
+                row_stride: cols
+                slot_w: 24i32
+                slot_h: 24i32
+                slot_x_off: 0i32
+                slot_y_off: 0i32
+                width: cols.to_i32() * 24i32
+                height: rows.to_i32() * 24i32
+                outside_x_off: 0i32
+                outside_y_off: 8i32
+                last_non_empty_slot
+            }
+        },
+    }
+}
+
+/// Returns the `(width, height)` to reserve inside a vanilla tooltip via `ClientTooltipComponent`.
+/// Returns `(0, 0)` for `OUTSIDE*` positions (matching upstream `PreviewClientTooltipComponent`).
+@budget(max_heap_allocs: 0)
+pub fn tooltip_reserved_size(metrics: PreviewMetrics, pos: PreviewPosition) -> (u32, u32) {
+    if pos != .Inside || metrics.width <= 0i32 || metrics.height <= 0i32 {
+        return (0u32, 0u32)
+    }
+    (metrics.width.to_u32(), (metrics.height + 4i32).to_u32())
+}
+
+/// Computes the final, screen-clamped placement for a preview window.
+/// Matches upstream `PreviewClientTooltipComponent.extractImage` and adds strict
+/// clamping on both X and Y so the window never clips off-screen at any resolution
+/// (including `1280x720` `guiScale: 2` and `3440x1440` `guiScale: 3`).
+@budget(max_heap_allocs: 0)
+pub fn compute_preview_placement(
+    metrics: PreviewMetrics,
+    requested_pos: PreviewPosition,
+    image_x: i32,
+    image_y: i32,
+    tooltip_top_x: i32,
+    tooltip_top_y: i32,
+    tooltip_w: i32,
+    tooltip_h: i32,
+    mouse_x: i32,
+    screen_w: i32,
+    screen_h: i32,
+) -> PreviewPlacement {
+    let sw: i32 = if screen_w > 0i32 { screen_w } else { 0i32 }
+    let sh: i32 = if screen_h > 0i32 { screen_h } else { 0i32 }
+    let pw: i32 = if metrics.width > 0i32 { metrics.width } else { 0i32 }
+    let ph: i32 = if metrics.height > 0i32 { metrics.height } else { 0i32 }
+
+    let pos: PreviewPosition = if tooltip_top_x == COORD_UNSET || tooltip_top_y == COORD_UNSET {
+        .Inside
+    } else {
+        requested_pos
+    }
+    let auto_pos: bool = pos == .Outside
+    let x: i32 = image_x
+    let y: i32 = image_y
+    let total_w: i32 = if tooltip_w > pw { tooltip_w } else { pw }
+    let ttx: i32 = if tooltip_top_x == COORD_UNSET { image_x } else { tooltip_top_x }
+    let tty: i32 = if tooltip_top_y == COORD_UNSET { image_y } else { tooltip_top_y }
+    let on_side: bool = false
+
+    if pos == .Outside {
+        pos = if tty + tooltip_h + ph > sh { .OutsideTop } else { .OutsideBottom }
+    }
+
+    if pos == .OutsideTop {
+        x = image_x + metrics.outside_x_off
+        y = tty - ph - metrics.outside_y_off
+    } else if pos == .OutsideBottom {
+        x = image_x + metrics.outside_x_off
+        y = tty + tooltip_h + metrics.outside_y_off
+    }
+
+    if pos == .OutsideTop || pos == .OutsideBottom {
+        if y < 0i32 || y + ph > sh {
+            let resolved: bool = false
+            if auto_pos {
+                let y_off: i32 = metrics.outside_y_off
+                let y_flip: i32 = if pos == .OutsideBottom {
+                    tty - ph - y_off
+                } else {
+                    tty + tooltip_h + y_off
+                }
+                if y_flip >= 0i32 && y_flip + ph <= sh {
+                    y = y_flip
+                    pos = if pos == .OutsideBottom { .OutsideTop } else { .OutsideBottom }
+                    resolved = true
+                }
+            }
+            if !resolved {
+                let tooltip_left_of_cursor: bool = ttx + tooltip_w / 2i32 < mouse_x
+                let max_x: i32 = if sw > pw { sw - pw } else { 0i32 }
+                if tooltip_left_of_cursor {
+                    let cand: i32 = ttx + tooltip_w + OUTSIDE_SIDE_GAP
+                    x = if cand < max_x { cand } else { max_x }
+                } else {
+                    let cand: i32 = ttx - pw - OUTSIDE_SIDE_GAP
+                    x = if cand > 0i32 { cand } else { 0i32 }
+                }
+                y = tty + (tooltip_h - ph) / 2i32
+                let max_y: i32 = if sh > ph { sh - ph } else { 0i32 }
+                y = clamp_i32(y, 0i32, max_y)
+                total_w = pw
+                ttx = x
+                tty = y
+                on_side = true
+            }
+        }
+        // Account for vanilla-theme 4px outer tooltip border when rendered outside.
+        let margin: i32 = if metrics.theme == .Vanilla { 4i32 } else { 0i32 }
+        let max_x: i32 = if sw > pw + margin { sw - pw - margin } else { 0i32 }
+        let min_x: i32 = if sw >= pw + margin * 2i32 { margin } else { 0i32 }
+        let max_y: i32 = if sh > ph + margin { sh - ph - margin } else { 0i32 }
+        let min_y: i32 = if sh >= ph + margin * 2i32 { margin } else { 0i32 }
+        if metrics.theme == .Vanilla && !on_side {
+            let draw_x: i32 = x + (total_w - pw) / 2i32
+            let clamped_draw_x: i32 = clamp_i32(draw_x, min_x, max_x)
+            if clamped_draw_x != draw_x {
+                x = clamped_draw_x
+                total_w = pw
+            }
+        } else {
+            x = clamp_i32(x, min_x, max_x)
+        }
+        y = clamp_i32(y, min_y, max_y)
+    } else {
+        // Inside mode: still guard against overflowing the viewport (including centered Vanilla theme).
+        let max_x: i32 = if sw > pw { sw - pw } else { 0i32 }
+        let max_y: i32 = if sh > ph { sh - ph } else { 0i32 }
+        if metrics.theme == .Vanilla && total_w > pw {
+            let draw_x: i32 = x + (total_w - pw) / 2i32
+            let clamped_draw_x: i32 = clamp_i32(draw_x, 0i32, max_x)
+            if clamped_draw_x != draw_x {
+                x = clamped_draw_x
+                total_w = pw
+            }
+        } else {
+            x = clamp_i32(x, 0i32, max_x)
+        }
+        y = clamp_i32(y, 0i32, max_y)
+    }
+
+    PreviewPlacement {
+        x
+        y
+        viewport_w: total_w
+        viewport_h: ph
+        tooltip_top_x: ttx
+        tooltip_top_y: tty
+        resolved_position: pos
+        placed_on_side: on_side
+    }
+}
+
+/// Returns the actual top-left X where slots begin drawing (centered for `Theme.Vanilla`).
+@budget(max_heap_allocs: 0)
+pub fn preview_draw_origin_x(metrics: PreviewMetrics, placement: PreviewPlacement) -> i32 {
+    if metrics.theme == .Vanilla && placement.viewport_w > metrics.width {
+        placement.x + (placement.viewport_w - metrics.width) / 2i32
+    } else {
+        placement.x
+    }
+}
+
+/// Returns the slot index at `(rel_x, rel_y)` relative to the preview draw origin,
+/// or `-1` when outside all valid slots.
+@budget(max_heap_allocs: 0)
+pub fn slot_at_point(metrics: PreviewMetrics, rel_x: i32, rel_y: i32) -> i32 {
+    if metrics.inv_size == 0u32 || metrics.cols == 0u32 || metrics.rows == 0u32 {
+        return -1i32
+    }
+    let rx: i32 = if metrics.theme == .Vanilla { rel_x - 1i32 } else { rel_x }
+    let ry: i32 = if metrics.theme == .Vanilla { rel_y - 1i32 } else { rel_y }
+    if rx + 1i32 < metrics.slot_x_off || ry + 1i32 < metrics.slot_y_off {
+        return -1i32
+    }
+    let sx: i32 = (rx + 1i32 - metrics.slot_x_off) / metrics.slot_w
+    let sy: i32 = (ry + 1i32 - metrics.slot_y_off) / metrics.slot_h
+    if sx < 0i32 || sy < 0i32 || sx >= metrics.cols.to_i32() || sy >= metrics.rows.to_i32() {
+        return -1i32
+    }
+    let idx: i32 = sx + sy * metrics.row_stride.to_i32()
+    if idx < 0i32 || idx >= metrics.inv_size.to_i32() {
+        return -1i32
+    }
+    idx
+}
+
+/// Returns the top-left `(x, y)` of slot `slot_idx` inside a preview drawn at `(origin_x, origin_y)`.
+@budget(max_heap_allocs: 0)
+pub fn slot_origin(metrics: PreviewMetrics, origin_x: i32, origin_y: i32, slot_idx: u32) -> (i32, i32) {
+    let stride: u32 = if metrics.row_stride == 0u32 { 1u32 } else { metrics.row_stride }
+    let col: i32 = (slot_idx % stride).to_i32()
+    let row: i32 = (slot_idx / stride).to_i32()
+    (
+        origin_x + metrics.slot_x_off + col * metrics.slot_w,
+        origin_y + metrics.slot_y_off + row * metrics.slot_h,
+    )
+}
+
+/// Computes a clamped vanilla `DefaultTooltipPositioner`-style `(x, y)` for a standalone
+/// tooltip plate of inner size `(w, h)` anchored at `(mouse_x, mouse_y)`.
+@budget(max_heap_allocs: 0)
+pub fn position_tooltip_clamped(mouse_x: i32, mouse_y: i32, w: i32, h: i32, screen_w: i32, screen_h: i32) -> (i32, i32) {
+    let x: i32 = mouse_x + 12i32
+    let y: i32 = mouse_y - 12i32
+    if x + w + 4i32 > screen_w {
+        x = mouse_x - 16i32 - w
+    }
+    let max_x: i32 = if screen_w > w + 4i32 { screen_w - w - 4i32 } else { 0i32 }
+    let min_x: i32 = if screen_w >= w + 8i32 { 4i32 } else { 0i32 }
+    x = clamp_i32(x, min_x, max_x)
+    if y + h + 6i32 > screen_h {
+        y = screen_h - h - 6i32
+    }
+    let max_y: i32 = if screen_h > h + 4i32 { screen_h - h - 4i32 } else { 0i32 }
+    let min_y: i32 = if screen_h >= h + 8i32 { 4i32 } else { 0i32 }
+    y = clamp_i32(y, min_y, max_y)
+    (x, y)
+}

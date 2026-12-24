@@ -1,0 +1,1160 @@
+namespace shulkerboxtooltip
+
+// Exact upstream `v5.4.4+26.4` `PreviewProvider` registry (68 explicit items +
+// `GenericContainerPreviewProvider` + `OverridingPreviewProvider` with all 15
+// data-driven `custom_data.shulkerboxtooltip` override fields), preview-type
+// resolution, vanilla tooltip suppression predicates, and tooltip line builders.
+
+/// Total number of explicitly registered vanilla preview-provider items in upstream `v5.4.4+26.4`.
+pub const EXPLICIT_PROVIDER_COUNT: u64 = 68u64
+
+/// Default priority of explicitly registered providers (matches `PreviewProvider.getPriority`).
+pub const PROVIDER_PRIORITY_DEFAULT: i32 = 1000i32
+
+/// Priority of `GenericContainerPreviewProvider`.
+pub const PROVIDER_PRIORITY_GENERIC: i32 = 0i32
+
+/// Maximum accepted JSON payload bytes for `parse_preview_overrides_json`.
+pub const MAX_OVERRIDE_JSON_BYTES: u64 = 4096u64
+
+/// Provider behavior family matching upstream's concrete `PreviewProvider` classes.
+@derive(Copy, Eq)
+pub enum ProviderKind {
+    /// Undyed and 16 dyed shulker boxes (`ShulkerBoxPreviewProvider`).
+    ShulkerBox
+    /// Standard block-entity container (`InventoryAwarePreviewProvider`).
+    BlockEntity
+    /// Lectern reading `minecraft:block_entity_data` `"Book"` (`LecternPreviewProvider`).
+    Lectern
+    /// Player Ender Chest (`EnderChestPreviewProvider`).
+    EnderChest
+    /// Undyed and 16 dyed bundles (`BundlePreviewProvider`).
+    Bundle
+    /// Fallback for any other item carrying `minecraft:container` (`GenericContainerPreviewProvider`).
+    GenericContainer
+}
+
+/// Static specification of one registered preview provider.
+@derive(Copy, Eq)
+pub struct ProviderSpec {
+    /// Canonical `xxh64("ns:path", 0)` of the target item (`0` for generic fallback).
+    pub item_hash: u64
+    /// Folded 28-bit `ResourceKey` ID of `item_hash` (`0` for generic fallback).
+    pub id28: u32
+    /// Provider behavior family.
+    pub kind: ProviderKind
+    /// Default maximum container slot count.
+    pub max_inv_size: u32
+    /// Default full-mode row size (`0` means use `config.preview.default_max_row_size`).
+    pub max_row_size: i32
+    /// Default compact-mode row size (`0` means use `config.preview.default_max_row_size`).
+    pub compact_max_row_size: i32
+    /// Whether this container supports `minecraft:container_loot` (`RandomizableContainer`).
+    pub can_use_loot_tables: bool
+    /// Index into `ColorTable` (`COLOR_*`).
+    pub color_key: u8
+    /// Relative registration priority (higher wins on collision).
+    pub priority: i32
+}
+
+/// Data-driven `window_color` override (either a registered `ColorKey` or a literal 24-bit RGB).
+@derive(Copy, Eq)
+pub enum WindowColorOverride {
+    /// No override specified.
+    None
+    /// References a registered `COLOR_*` index.
+    Key { pub idx: u8 }
+    /// Literal 24-bit `0x00RRGGBB` integer.
+    Rgb { pub rgb: u32 }
+}
+
+/// Data-driven preview overrides from `minecraft:custom_data.shulkerboxtooltip`
+/// (all 15 fields of upstream `OverridingPreviewProvider.PreviewOverrides`).
+pub struct PreviewOverrides {
+    /// Override for `shouldDisplay`.
+    pub should_display: Option<bool>
+    /// Override for `getInventoryMaxSize` (clamped to `0..=MAX_PREVIEW_SLOTS`).
+    pub inventory_max_size: Option<u32>
+    /// Override for `getActiveSlotCount` (clamped to `0..=MAX_PREVIEW_SLOTS`).
+    pub active_slot_count: Option<u32>
+    /// Override for `getSelectedSlot` (`-1` or `0..MAX_PREVIEW_SLOTS`).
+    pub selected_slot: Option<i32>
+    /// Override for `getMaxRowSize` (`0..=MAX_ROW_SIZE_CAP`).
+    pub max_row_size: Option<i32>
+    /// Override for `getCompactMaxRowSize` (`0..=MAX_ROW_SIZE_CAP`).
+    pub compact_max_row_size: Option<i32>
+    /// Override for `isFullPreviewAvailable`.
+    pub full_preview_available: Option<bool>
+    /// Override for `showTooltipHints`.
+    pub show_tooltip_hints: Option<bool>
+    /// Override for compact hint translation key (empty when unset).
+    pub tooltip_hint_lang_key: str
+    /// Override for full hint translation key (empty when unset).
+    pub full_tooltip_hint_lang_key: str
+    /// Override for lock hint translation key (empty when unset).
+    pub lock_tooltip_hint_lang_key: str
+    /// Override for preview window tint color.
+    pub window_color: WindowColorOverride
+    /// Override for preview sprite identifier (empty when unset).
+    pub texture: str
+    /// Reserved upstream `can_insert_items` flag.
+    pub can_insert_items: Option<bool>
+    /// Reserved upstream `can_extract_items` flag.
+    pub can_extract_items: Option<bool>
+}
+
+/// Returns an empty `PreviewOverrides` with no fields set.
+pub fn PreviewOverrides.empty() -> PreviewOverrides {
+    PreviewOverrides {
+        should_display: .None
+        inventory_max_size: .None
+        active_slot_count: .None
+        selected_slot: .None
+        max_row_size: .None
+        compact_max_row_size: .None
+        full_preview_available: .None
+        show_tooltip_hints: .None
+        tooltip_hint_lang_key: ""
+        full_tooltip_hint_lang_key: ""
+        lock_tooltip_hint_lang_key: ""
+        window_color: .None
+        texture: ""
+        can_insert_items: .None
+        can_extract_items: .None
+    }
+}
+
+/// Returns a deep copy of `o`.
+pub fn preview_overrides_clone(o: PreviewOverrides) -> PreviewOverrides {
+    PreviewOverrides {
+        should_display: o.should_display
+        inventory_max_size: o.inventory_max_size
+        active_slot_count: o.active_slot_count
+        selected_slot: o.selected_slot
+        max_row_size: o.max_row_size
+        compact_max_row_size: o.compact_max_row_size
+        full_preview_available: o.full_preview_available
+        show_tooltip_hints: o.show_tooltip_hints
+        tooltip_hint_lang_key: o.tooltip_hint_lang_key.clone()
+        full_tooltip_hint_lang_key: o.full_tooltip_hint_lang_key.clone()
+        lock_tooltip_hint_lang_key: o.lock_tooltip_hint_lang_key.clone()
+        window_color: o.window_color
+        texture: o.texture.clone()
+        can_insert_items: o.can_insert_items
+        can_extract_items: o.can_extract_items
+    }
+}
+
+/// Metadata extracted from a hovered `ItemStack` for provider evaluation.
+pub struct PreviewStackMeta {
+    /// Canonical `xxh64("ns:path", 0)` item registry ID hash.
+    pub item_hash: u64
+    /// Interned component patch ID (`0` when empty).
+    pub meta_id: u32
+    /// Bitmask of `META_FLAG_*`.
+    pub flags: u32
+    /// Number of entries in `minecraft:bundle_contents` (`0` for non-bundles).
+    pub bundle_size: u32
+    /// Selected index in `minecraft:bundle_contents` (`-1` when none).
+    pub bundle_selected_index: i32
+    /// Optional `minecraft:container_loot` table identifier (`"ns:path"`, empty when absent).
+    pub loot_table_id: str
+    /// Whether a local player owner is present (required for Ender Chest previews).
+    pub has_owner: bool
+    /// Whether the client-side Ender Chest cache has an entry (possibly empty).
+    pub ec_has_cache: bool
+    /// Optional data-driven overrides parsed from `minecraft:custom_data.shulkerboxtooltip`.
+    pub overrides: PreviewOverrides
+}
+
+/// Constructs a default `PreviewStackMeta` for `item_hash`.
+pub fn PreviewStackMeta.new(item_hash: u64) -> PreviewStackMeta {
+    PreviewStackMeta {
+        item_hash
+        meta_id: META_ID_EMPTY
+        flags: 0u32
+        bundle_size: 0u32
+        bundle_selected_index: -1i32
+        loot_table_id: ""
+        has_owner: true
+        ec_has_cache: false
+        overrides: PreviewOverrides.empty()
+    }
+}
+
+/// Fully resolved provider parameters for one `(stack, config)` evaluation.
+pub struct ResolvedProvider {
+    /// Underlying provider spec.
+    pub spec: ProviderSpec
+    /// Effective preview theme (`ShulkerBoxTooltip` or `Vanilla`).
+    pub theme: Theme
+    /// Effective maximum slot count (`0..=MAX_PREVIEW_SLOTS`).
+    pub inv_max_size: u32
+    /// Effective active (usable) slot count (`0..=inv_max_size`).
+    pub active_slot_count: u32
+    /// Effective force-highlighted slot index (`-1` when none).
+    pub selected_slot: i32
+    /// Effective full-mode row size (`1..=MAX_ROW_SIZE_CAP`).
+    pub full_row_size: u32
+    /// Effective compact-mode row size (`1..=MAX_ROW_SIZE_CAP`).
+    pub compact_row_size: u32
+    /// Whether full preview mode is supported.
+    pub full_preview_available: bool
+    /// Whether the preview window should display when requested.
+    pub should_display: bool
+    /// Whether tooltip summary/key-hint lines should be shown.
+    pub show_tooltip_hints: bool
+    /// Effective 24-bit `0x00RRGGBB` window tint color (already honoring `colored_preview`).
+    pub window_rgb: u32
+    /// Translation key for the compact-mode hint.
+    pub compact_hint_key: str
+    /// Translation key for the full-mode hint.
+    pub full_hint_key: str
+    /// Translation key for the lock-tooltip hint.
+    pub lock_hint_key: str
+}
+
+/// Snapshot of held preview modifier keys.
+@derive(Copy, Eq)
+pub struct PreviewKeyState {
+    /// Whether `controls.preview_key` is currently held.
+    pub preview_down: bool
+    /// Whether `controls.full_preview_key` is currently held.
+    pub full_down: bool
+    /// Whether `controls.lock_tooltip_key` is currently held.
+    pub lock_down: bool
+    /// Whether the tooltip comes from a lockable `SlotWidget`.
+    pub lock_hints_enabled: bool
+}
+
+/// Returns a `PreviewKeyState` with all keys released.
+@budget(max_heap_allocs: 0)
+pub fn PreviewKeyState.idle() -> PreviewKeyState {
+    PreviewKeyState {
+        preview_down: false
+        full_down: false
+        lock_down: false
+        lock_hints_enabled: false
+    }
+}
+
+/// Sorted registry of `ProviderSpec` entries supporting priority-based registration
+/// and zero-allocation lookup by `xxh64` item hash or folded 28-bit ID.
+pub struct ProviderRegistry {
+    /// Registered entries sorted ascending by `item_hash`.
+    pub entries: Vec<ProviderSpec>
+}
+
+/// Returns the singleton `ProviderSpec` for `GenericContainerPreviewProvider`.
+@budget(max_heap_allocs: 0)
+pub fn generic_container_provider() -> ProviderSpec {
+    ProviderSpec {
+        item_hash: 0u64
+        id28: 0u32
+        kind: .GenericContainer
+        max_inv_size: 27u32
+        max_row_size: 9i32
+        compact_max_row_size: 9i32
+        can_use_loot_tables: true
+        color_key: COLOR_GENERIC_CONTAINER
+        priority: PROVIDER_PRIORITY_GENERIC
+    }
+}
+
+priv fn prv_push(
+    mut reg: ProviderRegistry,
+    item_id: str,
+    kind: ProviderKind,
+    max_inv_size: u32,
+    row_size: i32,
+    can_loot: bool,
+    color_key: u8,
+) {
+    let h: u64 = id_hash(item_id)
+    let spec: ProviderSpec = ProviderSpec {
+        item_hash: h
+        id28: fold_id28(h)
+        kind
+        max_inv_size
+        max_row_size: row_size
+        compact_max_row_size: row_size
+        can_use_loot_tables: can_loot
+        color_key
+        priority: PROVIDER_PRIORITY_DEFAULT
+    }
+    provider_registry_register(mut reg, spec)
+}
+
+/// Registers `spec` into `reg`, replacing an existing entry for the same `item_hash`
+/// only when `spec.priority > existing.priority` (matching upstream `PreviewProviderRegistryImpl`).
+pub fn provider_registry_register(mut reg: ProviderRegistry, spec: ProviderSpec) {
+    if spec.item_hash == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].item_hash == spec.item_hash {
+            if spec.priority > reg.entries[i].priority {
+                reg.entries[i] = spec
+            }
+            return
+        }
+        i += 1u64
+    }
+    reg.entries.push(spec)
+    // Keep sorted by `item_hash` for O(log n) zero-alloc binary search.
+    let pos: u64 = reg.entries.len() - 1u64
+    while pos > 0u64 && reg.entries[pos - 1u64].item_hash > spec.item_hash {
+        let prev: ProviderSpec = reg.entries[pos - 1u64]
+        reg.entries[pos] = prev
+        pos -= 1u64
+    }
+    reg.entries[pos] = spec
+}
+
+/// Builds the complete upstream `v5.4.4+26.4` `ProviderRegistry` (68 explicit items).
+pub fn ProviderRegistry.vanilla() -> ProviderRegistry {
+    let reg: ProviderRegistry = ProviderRegistry {
+        entries: Vec.with_capacity<ProviderSpec>(EXPLICIT_PROVIDER_COUNT)
+    }
+
+    // 17 shulker boxes (undyed + 16 dyed), 27 slots, 9x3, RandomizableContainer.
+    prv_push(mut reg, "minecraft:shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:white_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_WHITE_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:orange_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_ORANGE_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:magenta_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_MAGENTA_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:light_blue_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_LIGHT_BLUE_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:yellow_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_YELLOW_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:lime_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_LIME_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:pink_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_PINK_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:gray_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_GRAY_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:light_gray_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_LIGHT_GRAY_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:cyan_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_CYAN_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:purple_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_PURPLE_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:blue_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_BLUE_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:brown_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_BROWN_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:green_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_GREEN_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:red_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_RED_SHULKER_BOX)
+    prv_push(mut reg, "minecraft:black_shulker_box", .ShulkerBox, 27u32, 9i32, true, COLOR_BLACK_SHULKER_BOX)
+
+    // Chests, 8 copper chests (WeatheringCopperCollection.PREFIXES), trapped chest, barrel.
+    prv_push(mut reg, "minecraft:chest", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:copper_chest", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:exposed_copper_chest", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:weathered_copper_chest", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:oxidized_copper_chest", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:waxed_copper_chest", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:waxed_exposed_copper_chest", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:waxed_weathered_copper_chest", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:waxed_oxidized_copper_chest", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:trapped_chest", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:barrel", .BlockEntity, 27u32, 9i32, true, COLOR_DEFAULT)
+
+    // Furnaces, dropper, dispenser, hopper, brewing stand, chiseled bookshelf, decorated pot.
+    prv_push(mut reg, "minecraft:furnace", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:blast_furnace", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:smoker", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:dropper", .BlockEntity, 9u32, 3i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:dispenser", .BlockEntity, 9u32, 3i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:hopper", .BlockEntity, 5u32, 5i32, true, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:brewing_stand", .BlockEntity, 5u32, 5i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:chiseled_bookshelf", .BlockEntity, 6u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:decorated_pot", .BlockEntity, 1u32, 1i32, true, COLOR_DEFAULT)
+
+    // 12 wooden shelves (ShelfBlockEntity.MAX_ITEMS = 3).
+    prv_push(mut reg, "minecraft:acacia_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:bamboo_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:birch_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:cherry_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:crimson_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:dark_oak_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:jungle_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:mangrove_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:oak_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:pale_oak_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:spruce_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:warped_shelf", .BlockEntity, 3u32, 3i32, false, COLOR_DEFAULT)
+
+    // Lectern (1 slot, reads block_entity_data.Book) and Ender Chest (27 slots, uses defaultMaxRowSize).
+    prv_push(mut reg, "minecraft:lectern", .Lectern, 1u32, 1i32, false, COLOR_DEFAULT)
+    prv_push(mut reg, "minecraft:ender_chest", .EnderChest, ENDER_CHEST_SLOTS, 0i32, false, COLOR_ENDER_CHEST)
+
+    // 17 bundles (undyed + 16 dyed).
+    prv_push(mut reg, "minecraft:bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_BUNDLE)
+    prv_push(mut reg, "minecraft:white_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_WHITE_BUNDLE)
+    prv_push(mut reg, "minecraft:orange_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_ORANGE_BUNDLE)
+    prv_push(mut reg, "minecraft:magenta_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_MAGENTA_BUNDLE)
+    prv_push(mut reg, "minecraft:light_blue_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_LIGHT_BLUE_BUNDLE)
+    prv_push(mut reg, "minecraft:yellow_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_YELLOW_BUNDLE)
+    prv_push(mut reg, "minecraft:lime_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_LIME_BUNDLE)
+    prv_push(mut reg, "minecraft:pink_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_PINK_BUNDLE)
+    prv_push(mut reg, "minecraft:gray_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_GRAY_BUNDLE)
+    prv_push(mut reg, "minecraft:light_gray_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_LIGHT_GRAY_BUNDLE)
+    prv_push(mut reg, "minecraft:cyan_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_CYAN_BUNDLE)
+    prv_push(mut reg, "minecraft:purple_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_PURPLE_BUNDLE)
+    prv_push(mut reg, "minecraft:blue_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_BLUE_BUNDLE)
+    prv_push(mut reg, "minecraft:brown_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_BROWN_BUNDLE)
+    prv_push(mut reg, "minecraft:green_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_GREEN_BUNDLE)
+    prv_push(mut reg, "minecraft:red_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_RED_BUNDLE)
+    prv_push(mut reg, "minecraft:black_bundle", .Bundle, BUNDLE_MAX_SLOTS, 0i32, false, COLOR_BLACK_BUNDLE)
+
+    reg
+}
+
+/// Zero-allocation binary search for an explicit provider matching `item_hash`.
+@budget(max_heap_allocs: 0)
+pub fn provider_lookup_hash(reg: ProviderRegistry, item_hash: u64) -> Option<ProviderSpec> {
+    if item_hash == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = reg.entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let cur: ProviderSpec = reg.entries[mid]
+        if cur.item_hash == item_hash {
+            return .Some(cur)
+        } else if cur.item_hash < item_hash {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Zero-allocation lookup for an explicit provider matching a folded 28-bit `ResourceKey` ID.
+@budget(max_heap_allocs: 0)
+pub fn provider_lookup_id28(reg: ProviderRegistry, id28: u32) -> Option<ProviderSpec> {
+    if id28 == 0u32 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < reg.entries.len() {
+        if reg.entries[i].id28 == id28 {
+            return .Some(reg.entries[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up the provider for `item_hash`, falling back to `GenericContainerPreviewProvider`
+/// when `generic_enabled && has_container` (matches upstream `PreviewProviderRegistryImpl.get(ItemStack)`).
+@budget(max_heap_allocs: 0)
+pub fn provider_lookup_stack(
+    reg: ProviderRegistry,
+    item_hash: u64,
+    has_container: bool,
+    generic_enabled: bool,
+) -> Option<ProviderSpec> {
+    if provider_lookup_hash(reg, item_hash) is .Some(spec) {
+        return .Some(spec)
+    }
+    if generic_enabled && has_container {
+        return .Some(generic_container_provider())
+    }
+    .None
+}
+
+/// Returns `true` when `item_hash` is one of the 17 vanilla shulker boxes.
+@budget(max_heap_allocs: 0)
+pub fn is_shulker_box_item(reg: ProviderRegistry, item_hash: u64) -> bool {
+    if provider_lookup_hash(reg, item_hash) is .Some(spec) {
+        spec.kind == .ShulkerBox
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when vanilla `ItemContainerContents.addToTooltip` should be suppressed.
+@budget(max_heap_allocs: 0)
+pub fn should_suppress_vanilla_container_tooltip(cfg: Config) -> bool {
+    cfg.tooltip.tooltip_type != .Vanilla
+}
+
+/// Returns `true` when vanilla `DataComponents.LORE` should be suppressed for `item_hash`.
+@budget(max_heap_allocs: 0)
+pub fn should_suppress_shulker_lore(reg: ProviderRegistry, cfg: Config, item_hash: u64) -> bool {
+    cfg.tooltip.hide_shulker_box_lore && is_shulker_box_item(reg, item_hash)
+}
+
+/// Computes the active `PreviewType` (matches upstream `ShulkerBoxTooltipClient.getCurrentPreviewType`).
+@budget(max_heap_allocs: 0)
+pub fn compute_preview_type(cfg: Config, keys: PreviewKeyState, has_full_preview: bool) -> PreviewType {
+    let requested: bool = cfg.preview.always_on || keys.preview_down
+    if !requested {
+        return .NoPreview
+    }
+    if !has_full_preview {
+        return .Compact
+    }
+    if cfg.preview.swap_modes {
+        if keys.full_down { .Compact } else { .Full }
+    } else {
+        if keys.full_down { .Full } else { .Compact }
+    }
+}
+
+/// Resolves a `ProviderSpec` plus `PreviewStackMeta` (including `PreviewOverrides`)
+/// and `non_empty_count` into a `ResolvedProvider`. Returns `.None` when no provider
+/// matches or `META_FLAG_HIDE_TOOLTIP` is set.
+pub fn resolve_provider(
+    reg: ProviderRegistry,
+    cfg: Config,
+    meta: PreviewStackMeta,
+    non_empty_count: u32,
+) -> Option<ResolvedProvider> {
+    if (meta.flags & META_FLAG_HIDE_TOOLTIP) != 0u32 {
+        return .None
+    }
+    let has_container: bool = (meta.flags & META_FLAG_HAS_CONTAINER) != 0u32
+    let has_bundle: bool = (meta.flags & META_FLAG_HAS_BUNDLE) != 0u32
+    let has_loot: bool = (meta.flags & META_FLAG_HAS_LOOT_TABLE) != 0u32
+    let has_be_data: bool = (meta.flags & META_FLAG_HAS_BLOCK_ENTITY_DATA) != 0u32
+
+    let .Some(spec) = provider_lookup_stack(reg, meta.item_hash, has_container, cfg.preview.generic_container_preview) else {
+        return .None
+    }
+
+    let eff_theme: Theme = if spec.kind == .Bundle {
+        match cfg.preview.theme_bundle {
+            .ShulkerBoxTooltip => .ShulkerBoxTooltip,
+            .Vanilla => .Vanilla,
+            .VanillaPlus => .Vanilla,
+        }
+    } else {
+        cfg.preview.theme
+    }
+
+    let base_max: u32 = if spec.kind == .EnderChest && !meta.has_owner {
+        0u32
+    } else {
+        spec.max_inv_size
+    }
+    let inv_max: u32 = clamp_u32(meta.overrides.inventory_max_size ?? base_max, 0u32, MAX_PREVIEW_SLOTS)
+
+    let base_active: u32 = if spec.kind == .Bundle {
+        if has_bundle { clamp_u32(meta.bundle_size, 0u32, inv_max) } else { 0u32 }
+    } else {
+        inv_max
+    }
+    let active_slots: u32 = clamp_u32(meta.overrides.active_slot_count ?? base_active, 0u32, inv_max)
+
+    let base_selected: i32 = if spec.kind == .Bundle && has_bundle && meta.bundle_selected_index >= 0i32 {
+        let items_cnt: u32 = meta.bundle_size
+        let start_slot: u32 = if active_slots > items_cnt { active_slots - items_cnt } else { 0u32 }
+        let idx: i32 = start_slot.to_i32() + meta.bundle_selected_index
+        if idx >= 0i32 && idx < active_slots.to_i32() { idx } else { -1i32 }
+    } else {
+        -1i32
+    }
+    let sel_raw: i32 = meta.overrides.selected_slot ?? base_selected
+    let selected_slot: i32 = if sel_raw >= 0i32 && sel_raw < inv_max.to_i32() { sel_raw } else { -1i32 }
+
+    let base_row: i32 = if spec.kind == .Bundle {
+        let g: i32 = cfg.preview.default_max_row_size
+        if g == 9i32 { 8i32 } else { g }
+    } else {
+        spec.max_row_size
+    }
+    let base_crow: i32 = if spec.kind == .Bundle { base_row } else { spec.compact_max_row_size }
+    let ov_row: i32 = meta.overrides.max_row_size ?? base_row
+    let ov_crow: i32 = meta.overrides.compact_max_row_size ?? base_crow
+    let (full_row, compact_row): (u32, u32) = resolve_row_sizes(ov_row, ov_crow, cfg.preview.default_max_row_size)
+
+    let base_display: bool = match spec.kind {
+        .ShulkerBox => {
+            if spec.can_use_loot_tables && has_loot { false } else { non_empty_count > 0u32 }
+        },
+        .BlockEntity => {
+            if spec.can_use_loot_tables && has_loot { false } else { non_empty_count > 0u32 }
+        },
+        .GenericContainer => {
+            if spec.can_use_loot_tables && has_loot { false } else { non_empty_count > 0u32 }
+        },
+        .Lectern => non_empty_count > 0u32,
+        .EnderChest => {
+            if !meta.has_owner {
+                false
+            } else if is_server_integration_active(cfg) {
+                non_empty_count > 0u32
+            } else {
+                meta.ec_has_cache && non_empty_count > 0u32
+            }
+        },
+        .Bundle => {
+            cfg.preview.theme_bundle != .Vanilla && has_bundle && non_empty_count > 0u32
+        },
+    }
+    // Never reveal ungenerated loot-table contents even if an override requests display.
+    let should_display: bool = if spec.can_use_loot_tables && has_loot {
+        false
+    } else {
+        meta.overrides.should_display ?? base_display
+    }
+
+    let base_hints: bool = match spec.kind {
+        .ShulkerBox => true,
+        .BlockEntity => base_display || (spec.can_use_loot_tables && has_loot && has_container),
+        .GenericContainer => has_container,
+        .Lectern => has_be_data,
+        .EnderChest => true,
+        .Bundle => true,
+    }
+    let show_hints: bool = meta.overrides.show_tooltip_hints ?? base_hints
+    let full_avail: bool = meta.overrides.full_preview_available ?? true
+
+    let window_rgb: u32 = if !cfg.colors.colored_preview {
+        color_table_get(cfg.colors.palette, COLOR_DEFAULT)
+    } else {
+        match meta.overrides.window_color {
+            .None => color_table_get(cfg.colors.palette, spec.color_key),
+            .Key { idx } => color_table_get(cfg.colors.palette, idx),
+            .Rgb { rgb } => rgb & 0x00FF_FFFFu32,
+        }
+    }
+
+    let compact_hint: str = if !meta.overrides.tooltip_hint_lang_key.is_empty() {
+        meta.overrides.tooltip_hint_lang_key.clone()
+    } else if spec.kind == .Bundle {
+        "shulkerboxtooltip.hint.sorted"
+    } else {
+        "shulkerboxtooltip.hint.compact"
+    }
+    let full_hint: str = if !meta.overrides.full_tooltip_hint_lang_key.is_empty() {
+        meta.overrides.full_tooltip_hint_lang_key.clone()
+    } else {
+        "shulkerboxtooltip.hint.full"
+    }
+    let lock_hint: str = if !meta.overrides.lock_tooltip_hint_lang_key.is_empty() {
+        meta.overrides.lock_tooltip_hint_lang_key.clone()
+    } else {
+        "shulkerboxtooltip.hint.lock"
+    }
+
+    .Some(ResolvedProvider {
+        spec
+        theme: eff_theme
+        inv_max_size: inv_max
+        active_slot_count: active_slots
+        selected_slot
+        full_row_size: full_row
+        compact_row_size: compact_row
+        full_preview_available: full_avail
+        should_display
+        show_tooltip_hints: show_hints
+        window_rgb
+        compact_hint_key: compact_hint
+        full_hint_key: full_hint
+        lock_hint_key: lock_hint
+    })
+}
+
+/// Returns `true` when the preview window is enabled, displayable, and actively requested.
+@budget(max_heap_allocs: 0)
+pub fn is_preview_active(cfg: Config, rp: ResolvedProvider, keys: PreviewKeyState) -> bool {
+    cfg.preview.enable
+        && rp.should_display
+        && compute_preview_type(cfg, keys, rp.full_preview_available) != .NoPreview
+}
+
+/// Returns `true` when vanilla's built-in `ItemStack.getTooltipImage()` (e.g. bundle tooltip)
+/// should be replaced by our preview component.
+@budget(max_heap_allocs: 0)
+pub fn should_replace_vanilla_tooltip_image(cfg: Config, rp: ResolvedProvider, keys: PreviewKeyState) -> bool {
+    is_preview_active(cfg, rp, keys)
+}
+
+/// Builds the exact tooltip lines appended by upstream `ShulkerBoxTooltipClient.modifyStackTooltip`
+/// (provider `addTooltip` lines when `tooltip_type == .Mod`, plus key hints when `show_key_hints`).
+pub fn build_tooltip_lines(
+    cfg: Config,
+    rp: ResolvedProvider,
+    meta: PreviewStackMeta,
+    non_empty_count: u32,
+    keys: PreviewKeyState,
+) -> Vec<TooltipLine> needs { marrow.Assets } {
+    let out: Vec<TooltipLine> = Vec.new<TooltipLine>()
+    if !rp.show_tooltip_hints {
+        return out
+    }
+    let has_loot: bool = (meta.flags & META_FLAG_HAS_LOOT_TABLE) != 0u32
+    let ptype: PreviewType = compute_preview_type(cfg, keys, rp.full_preview_available)
+
+    if cfg.tooltip.tooltip_type == .Mod {
+        match rp.spec.kind {
+            .ShulkerBox => {
+                if rp.spec.can_use_loot_tables && has_loot {
+                    match cfg.tooltip.loot_table_info_type {
+                        .Hide => out.push(tooltip_line_plain("???????", RGBA_GRAY)),
+                        .Simple => out.push(tooltip_line_plain(tr("shulkerboxtooltip.hint.loot_table"), RGBA_GRAY)),
+                        .Advanced => {
+                            let hdr: str = tr("shulkerboxtooltip.hint.loot_table.advanced")
+                            out.push(tooltip_line_plain("${hdr}: ", RGBA_WHITE))
+                            let lt: str = if meta.loot_table_id.is_empty() {
+                                "unknown"
+                            } else {
+                                truncate_utf8(meta.loot_table_id, MAX_LOOT_TABLE_BYTES)
+                            }
+                            out.push(tooltip_line_plain(" ${lt}", RGBA_GRAY))
+                        },
+                    }
+                } else if ptype != .Full {
+                    prv_push_count_line(mut out, non_empty_count)
+                }
+            },
+            .BlockEntity => prv_push_be_lines(mut out, cfg, rp, meta, has_loot, ptype, non_empty_count),
+            .GenericContainer => prv_push_be_lines(mut out, cfg, rp, meta, has_loot, ptype, non_empty_count),
+            .Lectern => {
+                if ptype != .Full {
+                    prv_push_count_line(mut out, non_empty_count)
+                }
+            },
+            .EnderChest => {
+                if is_server_integration_active(cfg) || meta.ec_has_cache {
+                    if ptype != .Full {
+                        prv_push_count_line(mut out, non_empty_count)
+                    }
+                } else {
+                    out.push(tooltip_line_plain(tr("container.shulkerbox.no_cache"), RGBA_GRAY))
+                }
+            },
+            .Bundle => {},
+        }
+    }
+
+    if cfg.tooltip.show_key_hints && cfg.preview.enable && rp.should_display {
+        let requested: bool = cfg.preview.always_on || keys.preview_down
+        // Preview / full-preview key hint.
+        if !(requested && keys.full_down) && !(!rp.full_preview_available && requested) {
+            let pk_name: str = key_display_name(cfg.controls.preview_key)
+            let prefix: str = if requested {
+                let fk_name: str = key_display_name(cfg.controls.full_preview_key)
+                if cfg.preview.always_on {
+                    "${fk_name}: "
+                } else {
+                    "${fk_name}+${pk_name}: "
+                }
+            } else {
+                "${pk_name}: "
+            }
+            let hint_key: str = if ptype == .NoPreview {
+                if cfg.preview.swap_modes { rp.full_hint_key.clone() } else { rp.compact_hint_key.clone() }
+            } else {
+                if cfg.preview.swap_modes { rp.compact_hint_key.clone() } else { rp.full_hint_key.clone() }
+            }
+            out.push(tooltip_line_prefixed(prefix, RGBA_GOLD, tr(hint_key), RGBA_WHITE))
+        }
+        // Lock tooltip key hint (only when preview is requested, unlocked, and on a lockable slot).
+        if requested && !keys.lock_down && keys.lock_hints_enabled {
+            let lk_name: str = key_display_name(cfg.controls.lock_tooltip_key)
+            out.push(tooltip_line_prefixed("${lk_name}: ", RGBA_GOLD, tr(rp.lock_hint_key), RGBA_WHITE))
+        }
+    }
+    out
+}
+
+priv fn prv_push_count_line(mut out: Vec<TooltipLine>, non_empty_count: u32) needs { marrow.Assets } {
+    if non_empty_count > 0u32 {
+        out.push(tooltip_line_plain(tr_fmt_u32("container.shulkerbox.contains", non_empty_count), RGBA_GRAY))
+    } else {
+        out.push(tooltip_line_plain(tr("container.shulkerbox.empty"), RGBA_GRAY))
+    }
+}
+
+priv fn prv_push_be_lines(
+    mut out: Vec<TooltipLine>,
+    cfg: Config,
+    rp: ResolvedProvider,
+    meta: PreviewStackMeta,
+    has_loot: bool,
+    ptype: PreviewType,
+    non_empty_count: u32,
+) needs { marrow.Assets } {
+    if rp.spec.can_use_loot_tables && has_loot {
+        match cfg.tooltip.loot_table_info_type {
+            .Hide => {},
+            .Simple => out.push(tooltip_line_plain(tr("shulkerboxtooltip.hint.loot_table"), RGBA_GRAY)),
+            .Advanced => {
+                let hdr: str = tr("shulkerboxtooltip.hint.loot_table.advanced")
+                out.push(tooltip_line_plain("${hdr}: ", RGBA_WHITE))
+                let lt: str = if meta.loot_table_id.is_empty() {
+                    "unknown"
+                } else {
+                    truncate_utf8(meta.loot_table_id, MAX_LOOT_TABLE_BYTES)
+                }
+                out.push(tooltip_line_plain(" ${lt}", RGBA_GRAY))
+            },
+        }
+    } else if ptype != .Full {
+        prv_push_count_line(mut out, non_empty_count)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded, fail-closed JSON parser for `PreviewOverrides` (all 15 fields)
+// ---------------------------------------------------------------------------
+
+priv fn prv_skip_ws(b: [u8], pos: u64) -> u64 {
+    let p: u64 = pos
+    while p < b.len() && (b[p] == 32u8 || b[p] == 9u8 || b[p] == 10u8 || b[p] == 13u8) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn prv_parse_json_str(b: [u8], pos: u64, max_len: u64) -> Option<(str, u64)> {
+    let p: u64 = prv_skip_ws(b, pos)
+    if p >= b.len() || b[p] != 34u8 {
+        return .None
+    }
+    p += 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p < b.len() {
+        let c: u8 = b[p]
+        if c == 34u8 {
+            let s: str = out.to_str() catch { std.Malformed { .. } => return .None }
+            return .Some((s, p + 1u64))
+        }
+        if c == 92u8 {
+            p += 1u64
+            if p >= b.len() {
+                return .None
+            }
+            let esc: u8 = b[p]
+            let mapped: u8 = match esc {
+                34u8 => 34u8,
+                92u8 => 92u8,
+                47u8 => 47u8,
+                110u8 => 10u8,
+                114u8 => 13u8,
+                116u8 => 9u8,
+                _ => return .None,
+            }
+            if out.len() >= max_len {
+                return .None
+            }
+            out.push_byte(mapped)
+        } else {
+            if c < 32u8 || out.len() >= max_len {
+                return .None
+            }
+            out.push_byte(c)
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn prv_parse_json_bool(b: [u8], pos: u64) -> Option<(bool, u64)> {
+    let p: u64 = prv_skip_ws(b, pos)
+    if p + 4u64 <= b.len() && b[p] == 116u8 && b[p + 1u64] == 114u8 && b[p + 2u64] == 117u8 && b[p + 3u64] == 101u8 {
+        return .Some((true, p + 4u64))
+    }
+    if p + 5u64 <= b.len() && b[p] == 102u8 && b[p + 1u64] == 97u8 && b[p + 2u64] == 108u8 && b[p + 3u64] == 115u8 && b[p + 4u64] == 101u8 {
+        return .Some((false, p + 5u64))
+    }
+    .None
+}
+
+priv fn prv_parse_json_i64(b: [u8], pos: u64) -> Option<(i64, u64)> {
+    let p: u64 = prv_skip_ws(b, pos)
+    if p >= b.len() {
+        return .None
+    }
+    let neg: bool = false
+    if b[p] == 45u8 {
+        neg = true
+        p += 1u64
+    }
+    let start: u64 = p
+    let acc: u64 = 0u64
+    while p < b.len() && b[p] >= 48u8 && b[p] <= 57u8 {
+        let d: u64 = (b[p] - 48u8).to_u64()
+        if acc > 900_000_000_000_000_000u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        p += 1u64
+    }
+    if p == start {
+        return .None
+    }
+    let val: i64 = if neg { 0i64 - acc.to_i64() } else { acc.to_i64() }
+    .Some((val, p))
+}
+
+priv fn prv_skip_json_value(b: [u8], pos: u64, depth: u32) -> Option<u64> {
+    if depth > 4u32 {
+        return .None
+    }
+    let p: u64 = prv_skip_ws(b, pos)
+    if p >= b.len() {
+        return .None
+    }
+    let c: u8 = b[p]
+    if c == 34u8 {
+        let .Some((_, np)) = prv_parse_json_str(b, p, MAX_OVERRIDE_JSON_BYTES) else { return .None }
+        return .Some(np)
+    }
+    if c == 116u8 || c == 102u8 {
+        let .Some((_, np)) = prv_parse_json_bool(b, p) else { return .None }
+        return .Some(np)
+    }
+    if c == 110u8 && p + 4u64 <= b.len() && b[p + 1u64] == 117u8 && b[p + 2u64] == 108u8 && b[p + 3u64] == 108u8 {
+        return .Some(p + 4u64)
+    }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        let .Some((_, np)) = prv_parse_json_i64(b, p) else { return .None }
+        return .Some(np)
+    }
+    if c == 123u8 {
+        p = prv_skip_ws(b, p + 1u64)
+        if p < b.len() && b[p] == 125u8 {
+            return .Some(p + 1u64)
+        }
+        while p < b.len() {
+            let .Some((_, kp)) = prv_parse_json_str(b, p, MAX_OVERRIDE_STR_BYTES) else { return .None }
+            p = prv_skip_ws(b, kp)
+            if p >= b.len() || b[p] != 58u8 { return .None }
+            let .Some(vp) = prv_skip_json_value(b, p + 1u64, depth + 1u32) else { return .None }
+            p = prv_skip_ws(b, vp)
+            if p >= b.len() { return .None }
+            if b[p] == 125u8 { return .Some(p + 1u64) }
+            if b[p] != 44u8 { return .None }
+            p += 1u64
+        }
+        return .None
+    }
+    if c == 91u8 {
+        p = prv_skip_ws(b, p + 1u64)
+        if p < b.len() && b[p] == 93u8 {
+            return .Some(p + 1u64)
+        }
+        while p < b.len() {
+            let .Some(vp) = prv_skip_json_value(b, p, depth + 1u32) else { return .None }
+            p = prv_skip_ws(b, vp)
+            if p >= b.len() { return .None }
+            if b[p] == 93u8 { return .Some(p + 1u64) }
+            if b[p] != 44u8 { return .None }
+            p += 1u64
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn prv_parse_window_color(b: [u8], pos: u64) -> Option<(WindowColorOverride, u64)> {
+    let p: u64 = prv_skip_ws(b, pos)
+    if p >= b.len() {
+        return .None
+    }
+    if b[p] == 45u8 || (b[p] >= 48u8 && b[p] <= 57u8) {
+        let .Some((v, np)) = prv_parse_json_i64(b, p) else { return .None }
+        if v < 0i64 || v > 0x00FF_FFFFi64 {
+            return .Some((.None, np))
+        }
+        return .Some((.Rgb { rgb: v.to_u32() }, np))
+    }
+    if b[p] != 123u8 {
+        return .None
+    }
+    p = prv_skip_ws(b, p + 1u64)
+    let cat: str = ""
+    let cid: str = ""
+    if p < b.len() && b[p] == 125u8 {
+        return .Some((.None, p + 1u64))
+    }
+    while p < b.len() {
+        let .Some((k, kp)) = prv_parse_json_str(b, p, MAX_OVERRIDE_STR_BYTES) else { return .None }
+        p = prv_skip_ws(b, kp)
+        if p >= b.len() || b[p] != 58u8 { return .None }
+        p += 1u64
+        if k == "category" {
+            let .Some((v, vp)) = prv_parse_json_str(b, p, MAX_OVERRIDE_STR_BYTES) else { return .None }
+            cat = v
+            p = vp
+        } else if k == "id" {
+            let .Some((v, vp)) = prv_parse_json_str(b, p, MAX_OVERRIDE_STR_BYTES) else { return .None }
+            cid = v
+            p = vp
+        } else {
+            let .Some(vp) = prv_skip_json_value(b, p, 2u32) else { return .None }
+            p = vp
+        }
+        p = prv_skip_ws(b, p)
+        if p >= b.len() { return .None }
+        if b[p] == 125u8 {
+            let ov: WindowColorOverride = if color_key_find(cat, cid) is .Some(idx) {
+                .Key { idx }
+            } else {
+                .None
+            }
+            return .Some((ov, p + 1u64))
+        }
+        if b[p] != 44u8 { return .None }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn prv_is_safe_lang_key(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > MAX_OVERRIDE_STR_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 97u8 && c <= 122u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 46u8 || c == 95u8 || c == 45u8 || c == 58u8 || c == 47u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses a bounded JSON object representing `minecraft:custom_data.shulkerboxtooltip`
+/// into `PreviewOverrides`. Mirrors upstream's `lenientOptionalFieldOf` behavior for
+/// unknown/mismatched fields while failing closed on malformed, deeply nested, or
+/// oversized (`> MAX_OVERRIDE_JSON_BYTES`) inputs.
+pub fn parse_preview_overrides_json(raw: [u8]) -> Option<PreviewOverrides> {
+    if raw.len() == 0u64 || raw.len() > MAX_OVERRIDE_JSON_BYTES {
+        return .None
+    }
+    let p: u64 = prv_skip_ws(raw, 0u64)
+    if p >= raw.len() || raw[p] != 123u8 {
+        return .None
+    }
+    let ov: PreviewOverrides = PreviewOverrides.empty()
+    p = prv_skip_ws(raw, p + 1u64)
+    if p < raw.len() && raw[p] == 125u8 {
+        let end_p: u64 = prv_skip_ws(raw, p + 1u64)
+        return if end_p == raw.len() { .Some(move ov) } else { .None }
+    }
+    while p < raw.len() {
+        let .Some((k, kp)) = prv_parse_json_str(raw, p, MAX_OVERRIDE_STR_BYTES) else { return .None }
+        p = prv_skip_ws(raw, kp)
+        if p >= raw.len() || raw[p] != 58u8 {
+            return .None
+        }
+        p = prv_skip_ws(raw, p + 1u64)
+        let handled: bool = false
+        if k == "should_display" {
+            if prv_parse_json_bool(raw, p) is .Some((v, np)) { ov.should_display = .Some(v)
+                p = np
+                handled = true }
+        } else if k == "full_preview_available" {
+            if prv_parse_json_bool(raw, p) is .Some((v, np)) { ov.full_preview_available = .Some(v)
+                p = np
+                handled = true }
+        } else if k == "show_tooltip_hints" {
+            if prv_parse_json_bool(raw, p) is .Some((v, np)) { ov.show_tooltip_hints = .Some(v)
+                p = np
+                handled = true }
+        } else if k == "can_insert_items" {
+            if prv_parse_json_bool(raw, p) is .Some((v, np)) { ov.can_insert_items = .Some(v)
+                p = np
+                handled = true }
+        } else if k == "can_extract_items" {
+            if prv_parse_json_bool(raw, p) is .Some((v, np)) { ov.can_extract_items = .Some(v)
+                p = np
+                handled = true }
+        } else if k == "inventory_max_size" {
+            if prv_parse_json_i64(raw, p) is .Some((v, np)) {
+                if v >= 0i64 {
+                    let c: u32 = if v > MAX_PREVIEW_SLOTS.to_i64() { MAX_PREVIEW_SLOTS } else { v.to_u32() }
+                    ov.inventory_max_size = .Some(c)
+                }
+                p = np
+                handled = true
+            }
+        } else if k == "active_slot_count" {
+            if prv_parse_json_i64(raw, p) is .Some((v, np)) {
+                if v >= 0i64 {
+                    let c: u32 = if v > MAX_PREVIEW_SLOTS.to_i64() { MAX_PREVIEW_SLOTS } else { v.to_u32() }
+                    ov.active_slot_count = .Some(c)
+                }
+                p = np
+                handled = true
+            }
+        } else if k == "selected_slot" {
+            if prv_parse_json_i64(raw, p) is .Some((v, np)) {
+                let c: i32 = if v < 0i64 || v >= MAX_PREVIEW_SLOTS.to_i64() { -1i32 } else { v.to_i32() }
+                ov.selected_slot = .Some(c)
+                p = np
+                handled = true
+            }
+        } else if k == "max_row_size" {
+            if prv_parse_json_i64(raw, p) is .Some((v, np)) {
+                if v >= 0i64 {
+                    let c: i32 = if v > MAX_ROW_SIZE_CAP.to_i64() { MAX_ROW_SIZE_CAP.to_i32() } else { v.to_i32() }
+                    ov.max_row_size = .Some(c)
+                }
+                p = np
+                handled = true
+            }
+        } else if k == "compact_max_row_size" {
+            if prv_parse_json_i64(raw, p) is .Some((v, np)) {
+                if v >= 0i64 {
+                    let c: i32 = if v > MAX_ROW_SIZE_CAP.to_i64() { MAX_ROW_SIZE_CAP.to_i32() } else { v.to_i32() }
+                    ov.compact_max_row_size = .Some(c)
+                }
+                p = np
+                handled = true
+            }
+        } else if k == "tooltip_hint_lang_key" {
+            if prv_parse_json_str(raw, p, MAX_OVERRIDE_STR_BYTES) is .Some((v, np)) {
+                if prv_is_safe_lang_key(v) { ov.tooltip_hint_lang_key = v }
+                p = np
+                handled = true
+            }
+        } else if k == "full_tooltip_hint_lang_key" {
+            if prv_parse_json_str(raw, p, MAX_OVERRIDE_STR_BYTES) is .Some((v, np)) {
+                if prv_is_safe_lang_key(v) { ov.full_tooltip_hint_lang_key = v }
+                p = np
+                handled = true
+            }
+        } else if k == "lock_tooltip_hint_lang_key" {
+            if prv_parse_json_str(raw, p, MAX_OVERRIDE_STR_BYTES) is .Some((v, np)) {
+                if prv_is_safe_lang_key(v) { ov.lock_tooltip_hint_lang_key = v }
+                p = np
+                handled = true
+            }
+        } else if k == "window_color" {
+            if prv_parse_window_color(raw, p) is .Some((wc, np)) {
+                ov.window_color = wc
+                p = np
+                handled = true
+            }
+        } else if k == "texture" {
+            if prv_parse_json_str(raw, p, MAX_OVERRIDE_STR_BYTES) is .Some((v, np)) {
+                if is_safe_identifier(v, MAX_OVERRIDE_STR_BYTES) { ov.texture = v }
+                p = np
+                handled = true
+            }
+        }
+        if !handled {
+            let .Some(np) = prv_skip_json_value(raw, p, 1u32) else { return .None }
+            p = np
+        }
+        p = prv_skip_ws(raw, p)
+        if p >= raw.len() {
+            return .None
+        }
+        if raw[p] == 125u8 {
+            let end_p: u64 = prv_skip_ws(raw, p + 1u64)
+            return if end_p == raw.len() { .Some(move ov) } else { .None }
+        }
+        if raw[p] != 44u8 {
+            return .None
+        }
+        p += 1u64
+    }
+    .None
+}

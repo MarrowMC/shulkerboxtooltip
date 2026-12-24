@@ -1,0 +1,341 @@
+namespace shulkerboxtooltip
+
+// All 37 upstream `ColorKey` entries across 3 categories (`default`, `shulker_boxes`,
+// `bundles`). Dyed defaults match Minecraft 26.4.1 `CommonColors.TEXTURE_TINT_COLORS`
+// clamped per channel via `(int)(255F * Math.max(0.15f, ch / 255f))`, matching
+// upstream `ColorKey.ofDye`.
+
+/// Total number of registered customizable `ColorKey` entries.
+pub const COLOR_KEY_COUNT: u64 = 37u64
+
+/// Color key index: `shulkerboxtooltip:default` / `default`.
+pub const COLOR_DEFAULT: u8 = 0u8
+/// Color key index: `shulkerboxtooltip:default` / `ender_chest`.
+pub const COLOR_ENDER_CHEST: u8 = 1u8
+/// Color key index: `shulkerboxtooltip:default` / `generic_container`.
+pub const COLOR_GENERIC_CONTAINER: u8 = 2u8
+
+/// Color key index: undyed `shulker_box`.
+pub const COLOR_SHULKER_BOX: u8 = 3u8
+/// Color key index: `white_shulker_box`.
+pub const COLOR_WHITE_SHULKER_BOX: u8 = 4u8
+/// Color key index: `orange_shulker_box`.
+pub const COLOR_ORANGE_SHULKER_BOX: u8 = 5u8
+/// Color key index: `magenta_shulker_box`.
+pub const COLOR_MAGENTA_SHULKER_BOX: u8 = 6u8
+/// Color key index: `light_blue_shulker_box`.
+pub const COLOR_LIGHT_BLUE_SHULKER_BOX: u8 = 7u8
+/// Color key index: `yellow_shulker_box`.
+pub const COLOR_YELLOW_SHULKER_BOX: u8 = 8u8
+/// Color key index: `lime_shulker_box`.
+pub const COLOR_LIME_SHULKER_BOX: u8 = 9u8
+/// Color key index: `pink_shulker_box`.
+pub const COLOR_PINK_SHULKER_BOX: u8 = 10u8
+/// Color key index: `gray_shulker_box`.
+pub const COLOR_GRAY_SHULKER_BOX: u8 = 11u8
+/// Color key index: `light_gray_shulker_box`.
+pub const COLOR_LIGHT_GRAY_SHULKER_BOX: u8 = 12u8
+/// Color key index: `cyan_shulker_box`.
+pub const COLOR_CYAN_SHULKER_BOX: u8 = 13u8
+/// Color key index: `purple_shulker_box`.
+pub const COLOR_PURPLE_SHULKER_BOX: u8 = 14u8
+/// Color key index: `blue_shulker_box`.
+pub const COLOR_BLUE_SHULKER_BOX: u8 = 15u8
+/// Color key index: `brown_shulker_box`.
+pub const COLOR_BROWN_SHULKER_BOX: u8 = 16u8
+/// Color key index: `green_shulker_box`.
+pub const COLOR_GREEN_SHULKER_BOX: u8 = 17u8
+/// Color key index: `red_shulker_box`.
+pub const COLOR_RED_SHULKER_BOX: u8 = 18u8
+/// Color key index: `black_shulker_box`.
+pub const COLOR_BLACK_SHULKER_BOX: u8 = 19u8
+
+/// Color key index: undyed `bundle`.
+pub const COLOR_BUNDLE: u8 = 20u8
+/// Color key index: `white_bundle`.
+pub const COLOR_WHITE_BUNDLE: u8 = 21u8
+/// Color key index: `orange_bundle`.
+pub const COLOR_ORANGE_BUNDLE: u8 = 22u8
+/// Color key index: `magenta_bundle`.
+pub const COLOR_MAGENTA_BUNDLE: u8 = 23u8
+/// Color key index: `light_blue_bundle`.
+pub const COLOR_LIGHT_BLUE_BUNDLE: u8 = 24u8
+/// Color key index: `yellow_bundle`.
+pub const COLOR_YELLOW_BUNDLE: u8 = 25u8
+/// Color key index: `lime_bundle`.
+pub const COLOR_LIME_BUNDLE: u8 = 26u8
+/// Color key index: `pink_bundle`.
+pub const COLOR_PINK_BUNDLE: u8 = 27u8
+/// Color key index: `gray_bundle`.
+pub const COLOR_GRAY_BUNDLE: u8 = 28u8
+/// Color key index: `light_gray_bundle`.
+pub const COLOR_LIGHT_GRAY_BUNDLE: u8 = 29u8
+/// Color key index: `cyan_bundle`.
+pub const COLOR_CYAN_BUNDLE: u8 = 30u8
+/// Color key index: `purple_bundle`.
+pub const COLOR_PURPLE_BUNDLE: u8 = 31u8
+/// Color key index: `blue_bundle`.
+pub const COLOR_BLUE_BUNDLE: u8 = 32u8
+/// Color key index: `brown_bundle`.
+pub const COLOR_BROWN_BUNDLE: u8 = 33u8
+/// Color key index: `green_bundle`.
+pub const COLOR_GREEN_BUNDLE: u8 = 34u8
+/// Color key index: `red_bundle`.
+pub const COLOR_RED_BUNDLE: u8 = 35u8
+/// Color key index: `black_bundle`.
+pub const COLOR_BLACK_BUNDLE: u8 = 36u8
+
+/// Category grouping for the 37 customizable color keys.
+@derive(Copy, Eq)
+pub enum ColorCategory {
+    /// `shulkerboxtooltip:default` (Miscellaneous).
+    Default
+    /// `shulkerboxtooltip:shulker_boxes` (Shulker Boxes).
+    ShulkerBoxes
+    /// `shulkerboxtooltip:bundles` (Bundles).
+    Bundles
+}
+
+/// Fixed-size, copyable table of all 37 active 24-bit `0x00RRGGBB` preview colors.
+@derive(Copy, Eq)
+pub struct ColorTable {
+    /// Packed `0x00RRGGBB` values indexed by `COLOR_*` (`0..37`).
+    pub rgb: [u32; 37]
+}
+
+/// Returns the default 24-bit `0x00RRGGBB` color for `idx` (`0..37`).
+@budget(max_heap_allocs: 0)
+pub fn color_key_default_rgb(idx: u8) -> u32 {
+    match idx {
+        0u8 => 0x00FF_FFFFu32,
+        1u8 => 0x000B_4B41u32,
+        2u8 => 0x00FF_FFFFu32,
+        3u8 => 0x0097_6797u32,
+        4u8 => 0x00F9_FFFEu32,
+        5u8 => 0x00F9_8026u32,
+        6u8 => 0x00C7_4EBDu32,
+        7u8 => 0x003A_B3DAu32,
+        8u8 => 0x00FE_D83Du32,
+        9u8 => 0x0080_C726u32,
+        10u8 => 0x00F3_8BAAu32,
+        11u8 => 0x0047_4F52u32,
+        12u8 => 0x009D_9D97u32,
+        13u8 => 0x0026_9C9Cu32,
+        14u8 => 0x0089_32B8u32,
+        15u8 => 0x003C_44AAu32,
+        16u8 => 0x0083_5432u32,
+        17u8 => 0x005E_7C26u32,
+        18u8 => 0x00B0_2E26u32,
+        19u8 => 0x0026_2626u32,
+        20u8 => 0x0084_4B2Bu32,
+        21u8 => 0x00F9_FFFEu32,
+        22u8 => 0x00F9_8026u32,
+        23u8 => 0x00C7_4EBDu32,
+        24u8 => 0x003A_B3DAu32,
+        25u8 => 0x00FE_D83Du32,
+        26u8 => 0x0080_C726u32,
+        27u8 => 0x00F3_8BAAu32,
+        28u8 => 0x0047_4F52u32,
+        29u8 => 0x009D_9D97u32,
+        30u8 => 0x0026_9C9Cu32,
+        31u8 => 0x0089_32B8u32,
+        32u8 => 0x003C_44AAu32,
+        33u8 => 0x0083_5432u32,
+        34u8 => 0x005E_7C26u32,
+        35u8 => 0x00B0_2E26u32,
+        36u8 => 0x0026_2626u32,
+        _ => 0x00FF_FFFFu32,
+    }
+}
+
+/// Constructs a `ColorTable` initialized to all 37 upstream default RGB values.
+@budget(max_heap_allocs: 0)
+pub fn ColorTable.defaults() -> ColorTable {
+    let arr: [u32; 37] = [0x00FF_FFFFu32; 37]
+    let i: u64 = 0u64
+    while i < COLOR_KEY_COUNT {
+        arr[i] = color_key_default_rgb(i.to_u8())
+        i += 1u64
+    }
+    ColorTable { rgb: arr }
+}
+
+/// Returns the active 24-bit RGB color for `idx`, defaulting to `COLOR_DEFAULT` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn color_table_get(t: ColorTable, idx: u8) -> u32 {
+    let i: u64 = idx.to_u64()
+    if i < COLOR_KEY_COUNT {
+        t.rgb[i] & 0x00FF_FFFFu32
+    } else {
+        t.rgb[0u64] & 0x00FF_FFFFu32
+    }
+}
+
+/// Sets the 24-bit RGB color for `idx` (ignoring alpha and out-of-range indices).
+@budget(max_heap_allocs: 0)
+pub fn color_table_set(mut t: ColorTable, idx: u8, rgb: u32) {
+    let i: u64 = idx.to_u64()
+    if i < COLOR_KEY_COUNT {
+        t.rgb[i] = rgb & 0x00FF_FFFFu32
+    }
+}
+
+/// Returns the `ColorCategory` for color key `idx`.
+@budget(max_heap_allocs: 0)
+pub fn color_key_category(idx: u8) -> ColorCategory {
+    if idx <= 2u8 {
+        .Default
+    } else if idx <= 19u8 {
+        .ShulkerBoxes
+    } else {
+        .Bundles
+    }
+}
+
+/// Returns the upstream translation key for a `ColorCategory` header.
+pub fn color_category_lang_key(cat: ColorCategory) -> str {
+    match cat {
+        .Default => "shulkerboxtooltip.colors.shulkerboxtooltip.default",
+        .ShulkerBoxes => "shulkerboxtooltip.colors.shulkerboxtooltip.shulker_boxes",
+        .Bundles => "shulkerboxtooltip.colors.shulkerboxtooltip.bundles",
+    }
+}
+
+/// Returns the upstream identifier string (within its category) for color key `idx`.
+pub fn color_key_id(idx: u8) -> str {
+    match idx {
+        0u8 => "default",
+        1u8 => "ender_chest",
+        2u8 => "generic_container",
+        3u8 => "shulker_box",
+        4u8 => "white_shulker_box",
+        5u8 => "orange_shulker_box",
+        6u8 => "magenta_shulker_box",
+        7u8 => "light_blue_shulker_box",
+        8u8 => "yellow_shulker_box",
+        9u8 => "lime_shulker_box",
+        10u8 => "pink_shulker_box",
+        11u8 => "gray_shulker_box",
+        12u8 => "light_gray_shulker_box",
+        13u8 => "cyan_shulker_box",
+        14u8 => "purple_shulker_box",
+        15u8 => "blue_shulker_box",
+        16u8 => "brown_shulker_box",
+        17u8 => "green_shulker_box",
+        18u8 => "red_shulker_box",
+        19u8 => "black_shulker_box",
+        20u8 => "bundle",
+        21u8 => "white_bundle",
+        22u8 => "orange_bundle",
+        23u8 => "magenta_bundle",
+        24u8 => "light_blue_bundle",
+        25u8 => "yellow_bundle",
+        26u8 => "lime_bundle",
+        27u8 => "pink_bundle",
+        28u8 => "gray_bundle",
+        29u8 => "light_gray_bundle",
+        30u8 => "cyan_bundle",
+        31u8 => "purple_bundle",
+        32u8 => "blue_bundle",
+        33u8 => "brown_bundle",
+        34u8 => "green_bundle",
+        35u8 => "red_bundle",
+        36u8 => "black_bundle",
+        _ => "default",
+    }
+}
+
+/// Returns the `.bcfg` config key (relative to `shulkerboxtooltip.`) for color key `idx`.
+pub fn color_key_cfg_key(idx: u8) -> str {
+    let cat_s: str = match color_key_category(idx) {
+        .Default => "default",
+        .ShulkerBoxes => "shulker_boxes",
+        .Bundles => "bundles",
+    }
+    let id_s: str = color_key_id(idx)
+    "colors.${cat_s}.${id_s}"
+}
+
+/// Returns the upstream localization key for color key `idx`.
+pub fn color_key_lang_key(idx: u8) -> str {
+    match idx {
+        0u8 => "shulkerboxtooltip.colors.shulkerboxtooltip.default.default",
+        1u8 => "block.minecraft.ender_chest",
+        2u8 => "shulkerboxtooltip.colors.shulkerboxtooltip.default.generic_container",
+        _ => {
+            let id_s: str = color_key_id(idx)
+            if idx <= 19u8 {
+                "block.minecraft.${id_s}"
+            } else {
+                "item.minecraft.${id_s}"
+            }
+        },
+    }
+}
+
+/// Returns the English fallback label for color key `idx`.
+pub fn color_key_fallback_label(idx: u8) -> str {
+    match idx {
+        0u8 => "Default",
+        1u8 => "Ender Chest",
+        2u8 => "Generic Container",
+        3u8 => "Shulker Box",
+        4u8 => "White Shulker Box",
+        5u8 => "Orange Shulker Box",
+        6u8 => "Magenta Shulker Box",
+        7u8 => "Light Blue Shulker Box",
+        8u8 => "Yellow Shulker Box",
+        9u8 => "Lime Shulker Box",
+        10u8 => "Pink Shulker Box",
+        11u8 => "Gray Shulker Box",
+        12u8 => "Light Gray Shulker Box",
+        13u8 => "Cyan Shulker Box",
+        14u8 => "Purple Shulker Box",
+        15u8 => "Blue Shulker Box",
+        16u8 => "Brown Shulker Box",
+        17u8 => "Green Shulker Box",
+        18u8 => "Red Shulker Box",
+        19u8 => "Black Shulker Box",
+        20u8 => "Bundle",
+        21u8 => "White Bundle",
+        22u8 => "Orange Bundle",
+        23u8 => "Magenta Bundle",
+        24u8 => "Light Blue Bundle",
+        25u8 => "Yellow Bundle",
+        26u8 => "Lime Bundle",
+        27u8 => "Pink Bundle",
+        28u8 => "Gray Bundle",
+        29u8 => "Light Gray Bundle",
+        30u8 => "Cyan Bundle",
+        31u8 => "Purple Bundle",
+        32u8 => "Blue Bundle",
+        33u8 => "Brown Bundle",
+        34u8 => "Green Bundle",
+        35u8 => "Red Bundle",
+        36u8 => "Black Bundle",
+        _ => "Default",
+    }
+}
+
+/// Resolves a `(category_id, color_id)` pair (from data-driven `window_color` overrides)
+/// to a `COLOR_*` index, or `.None` when unknown.
+pub fn color_key_find(category_id: str, color_id: str) -> Option<u8> {
+    let want_cat: ColorCategory = if category_id == "shulkerboxtooltip:default" || category_id == "default" {
+        .Default
+    } else if category_id == "shulkerboxtooltip:shulker_boxes" || category_id == "shulker_boxes" {
+        .ShulkerBoxes
+    } else if category_id == "shulkerboxtooltip:bundles" || category_id == "bundles" {
+        .Bundles
+    } else {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < COLOR_KEY_COUNT {
+        let idx: u8 = i.to_u8()
+        if color_key_category(idx) == want_cat && color_key_id(idx) == color_id {
+            return .Some(idx)
+        }
+        i += 1u64
+    }
+    .None
+}

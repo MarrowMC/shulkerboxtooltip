@@ -1,0 +1,747 @@
+namespace shulkerboxtooltip
+
+// Protocol v2.0 networking (handshake + Ender Chest sync), server-side rate-limited
+// and debounced per-player state (strictly owning-player-only, never leaking another
+// player's Ender Chest), and checksummed client-side `EnderChestCache` persistence.
+
+/// C2S handshake channel name (matches upstream `C2SMessages.HANDSHAKE_START`).
+pub const CH_C2S_HANDSHAKE: str = "shulkerboxtooltip:c2s_handshake"
+
+/// C2S Ender Chest update request channel name (matches upstream `C2SMessages.ENDER_CHEST_UPDATE_REQUEST`).
+pub const CH_C2S_EC_UPDATE_REQ: str = "shulkerboxtooltip:ec_update_req"
+
+/// S2C handshake response channel name (matches upstream `S2CMessages.HANDSHAKE_RESPONSE`).
+pub const CH_S2C_HANDSHAKE: str = "shulkerboxtooltip:s2c_handshake"
+
+/// S2C Ender Chest update channel name (matches upstream `S2CMessages.ENDER_CHEST_UPDATE`).
+pub const CH_S2C_EC_UPDATE: str = "shulkerboxtooltip:ec_update"
+
+/// `marrow.Save` blob key for the per-world / per-server client Ender Chest cache (`"SBTECC01"`).
+pub const SAVE_KEY_EC_CACHE: u64 = 0x5342_5445_4343_3031u64
+
+/// Four-byte little-endian wire magic `"SBT2"` (`0x32544253`).
+pub const WIRE_MAGIC: u32 = 0x3254_4253u32
+
+/// Four-byte little-endian cache blob magic `"SBEC"` (`0x43454253`).
+pub const CACHE_MAGIC: u32 = 0x4345_4253u32
+
+/// Current `EnderChestCache` binary blob format version.
+pub const CACHE_VERSION: u16 = 1u16
+
+/// Exact byte length of a `C2SHandshakeStart` packet.
+pub const C2S_HANDSHAKE_BYTES: u64 = 12u64
+
+/// Exact byte length of a `C2SEnderChestUpdateRequest` packet (no player ID field by design).
+pub const C2S_EC_REQ_BYTES: u64 = 4u64
+
+/// Exact byte length of an `S2CHandshakeResponse` packet.
+pub const S2C_HANDSHAKE_BYTES: u64 = 16u64
+
+/// Header byte length of an `S2CEnderChestUpdate` packet (`magic:4, count:2, reserved:2`).
+pub const S2C_EC_HEADER_BYTES: u64 = 8u64
+
+/// Encoded byte length of one non-empty Ender Chest slot entry.
+/// Layout: `slot:u16, flags:u16, count:u32, item_hash:u64, meta_id:u32, damage:u32, max_damage:u32`.
+pub const EC_SLOT_WIRE_BYTES: u64 = 28u64
+
+/// Maximum valid `S2CEnderChestUpdate` packet size (`8 + 27 * 28 = 764` bytes).
+pub const S2C_EC_MAX_BYTES: u64 = 8u64 + 27u64 * 28u64
+
+/// Header byte length of an `EnderChestCache` blob (`magic:4, ver:2, count:2, xxh64:8`).
+pub const CACHE_HEADER_BYTES: u64 = 16u64
+
+/// Maximum valid `EnderChestCache` blob size (`16 + 27 * 28 = 772` bytes).
+pub const CACHE_MAX_BYTES: u64 = 16u64 + 27u64 * 28u64
+
+/// Active Ender Chest sync debounce delay in milliseconds (matches upstream `EnderChestListener.DEBOUNCE_DELAY_MS`).
+pub const EC_DEBOUNCE_MS: u64 = 1_000u64
+
+/// Minimum interval between accepted passive `C2SEnderChestUpdateRequest` packets per player.
+pub const EC_REQ_MIN_INTERVAL_MS: u64 = 500u64
+
+/// Minimum interval between accepted `C2SHandshakeStart` packets per player.
+pub const HANDSHAKE_MIN_INTERVAL_MS: u64 = 1_000u64
+
+/// Maximum number of concurrent tracked clients in `ServerSyncState`.
+pub const MAX_TRACKED_CLIENTS: u64 = 512u64
+
+/// Maximum inbound packets drained per channel per hook invocation.
+pub const MAX_PACKETS_PER_DRAIN: u32 = 32u32
+
+/// Protocol version pair (matches upstream `ProtocolVersion`).
+@derive(Copy, Eq)
+pub struct ProtocolVersion {
+    /// Major revision (must match `PROTOCOL_MAJOR`).
+    pub major: u32
+    /// Minor revision (forward/backward compatible within the same major).
+    pub minor: u32
+}
+
+/// Returns the current protocol version (`2.0`).
+@budget(max_heap_allocs: 0)
+pub fn ProtocolVersion.current() -> ProtocolVersion {
+    ProtocolVersion { major: PROTOCOL_MAJOR, minor: PROTOCOL_MINOR }
+}
+
+/// Returns `true` when `v` is compatible with `ProtocolVersion.current()`.
+@budget(max_heap_allocs: 0)
+pub fn protocol_is_compatible(v: ProtocolVersion) -> bool {
+    v.major == PROTOCOL_MAJOR
+}
+
+/// Decoded `S2CHandshakeResponse` payload.
+@derive(Copy, Eq)
+pub struct HandshakeResponse {
+    /// Server protocol version.
+    pub version: ProtocolVersion
+    /// Server-authoritative synchronized configuration.
+    pub server_cfg: ServerConfig
+}
+
+/// Fixed-size 27-slot Ender Chest snapshot used on both client and server.
+@derive(Copy, Eq)
+pub struct EnderChestSnapshot {
+    /// Slots `0..27` (`preview_item_is_empty` when unoccupied).
+    pub slots: [PreviewItem; 27]
+}
+
+/// Returns an empty 27-slot `EnderChestSnapshot`.
+@budget(max_heap_allocs: 0)
+pub fn EnderChestSnapshot.empty() -> EnderChestSnapshot {
+    let arr: [PreviewItem; 27] = [preview_item_empty(0u16); 27]
+    let i: u64 = 0u64
+    while i < 27u64 {
+        arr[i] = preview_item_empty(i.to_u16())
+        i += 1u64
+    }
+    EnderChestSnapshot { slots: arr }
+}
+
+/// Returns the number of non-empty slots in `snap`.
+@budget(max_heap_allocs: 0)
+pub fn ec_snapshot_non_empty_count(snap: EnderChestSnapshot) -> u32 {
+    count_non_empty_items(snap.slots)
+}
+
+/// Client-side Ender Chest state combining live server-synced slots and persisted fallback cache.
+@derive(Copy, Eq)
+pub struct EnderChestCache {
+    /// Whether a server-synced snapshot has been received in the current session.
+    pub has_synced: bool
+    /// Latest server-synced 27-slot inventory.
+    pub synced: EnderChestSnapshot
+    /// Whether a persisted/observed fallback cache exists for the current world/server.
+    pub has_cached: bool
+    /// Cached 27-slot inventory for offline/no-server-integration fallback.
+    pub cached: EnderChestSnapshot
+}
+
+/// Returns an empty `EnderChestCache`.
+@budget(max_heap_allocs: 0)
+pub fn EnderChestCache.new() -> EnderChestCache {
+    EnderChestCache {
+        has_synced: false
+        synced: EnderChestSnapshot.empty()
+        has_cached: false
+        cached: EnderChestSnapshot.empty()
+    }
+}
+
+/// Records a freshly synced server snapshot and updates the fallback cache (matching upstream `S2CEnderChestUpdate`).
+@budget(max_heap_allocs: 0)
+pub fn ec_cache_apply_synced(mut ec: EnderChestCache, snap: EnderChestSnapshot) {
+    ec.has_synced = true
+    ec.synced = snap
+    ec.has_cached = true
+    ec.cached = snap
+}
+
+/// Records a locally observed Ender Chest snapshot (on closing an Ender Chest screen).
+@budget(max_heap_allocs: 0)
+pub fn ec_cache_put_local(mut ec: EnderChestCache, snap: EnderChestSnapshot) {
+    ec.has_cached = true
+    ec.cached = snap
+}
+
+/// Selects the active Ender Chest snapshot for display according to `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn ec_cache_active_snapshot(ec: EnderChestCache, cfg: Config) -> EnderChestSnapshot {
+    if is_server_integration_active(cfg) {
+        if ec.has_synced { ec.synced } else { EnderChestSnapshot.empty() }
+    } else if ec.has_cached {
+        ec.cached
+    } else {
+        EnderChestSnapshot.empty()
+    }
+}
+
+/// Returns `true` when an open container menu represents a vanilla Ender Chest screen
+/// (matches upstream `EnderChestScreenDetector.isEnderChestScreen`, preferring the
+/// exact translation key `"container.enderchest"` when provided so anvil-renamed chests
+/// cannot spoof the cache).
+pub fn is_ender_chest_menu(
+    menu_type_hash: u64,
+    title_key: str,
+    title_text: str,
+    localized_ec_title: str,
+) -> bool {
+    if menu_type_hash != id_hash("minecraft:generic_9x3") {
+        return false
+    }
+    if !title_key.is_empty() {
+        return title_key == "container.enderchest"
+    }
+    !localized_ec_title.is_empty() && title_text == localized_ec_title
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian wire helpers (zero-alloc)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn net_encode_slot(mut out: [u8], off: u64, slot_idx: u16, it: PreviewItem) {
+    let cnt: u32 = if it.count <= 0i64 {
+        0u32
+    } else if it.count > MAX_WIRE_STACK_COUNT.to_i64() {
+        MAX_WIRE_STACK_COUNT
+    } else {
+        it.count.to_u32()
+    }
+    let meta: u32 = if it.meta_id == META_ID_INVALID { META_ID_EMPTY } else { it.meta_id }
+    let dmg: u32 = if it.max_damage > 0u32 && it.damage > it.max_damage { it.max_damage } else { it.damage }
+    let _: bool = prim.write_u16_le(mut out, off, slot_idx)
+    let _: bool = prim.write_u16_le(mut out, off + 2u64, it.flags & ITEM_PREVIEW_FLAG_MASK)
+    let _: bool = prim.write_u32_le(mut out, off + 4u64, cnt)
+    let _: bool = prim.write_u64_le(mut out, off + 8u64, it.item_hash)
+    let _: bool = prim.write_u32_le(mut out, off + 16u64, meta)
+    let _: bool = prim.write_u32_le(mut out, off + 20u64, dmg)
+    let _: bool = prim.write_u32_le(mut out, off + 24u64, it.max_damage)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn net_decode_slots(raw: [u8], base_off: u64, count: u16) -> Option<EnderChestSnapshot> {
+    if count.to_u32() > ENDER_CHEST_SLOTS {
+        return .None
+    }
+    let expected: u64 = base_off + count.to_u64() * EC_SLOT_WIRE_BYTES
+    if raw.len() != expected {
+        return .None
+    }
+    let snap: EnderChestSnapshot = EnderChestSnapshot.empty()
+    let seen_mask: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let off: u64 = base_off + i * EC_SLOT_WIRE_BYTES
+        let slot: u16 = (prim.read_u16_le(raw, off) ?? 0u16)
+        let flags: u16 = (prim.read_u16_le(raw, off + 2u64) ?? 0u16)
+        let cnt: u32 = (prim.read_u32_le(raw, off + 4u64) ?? 0u32)
+        let item_hash: u64 = (prim.read_u64_le(raw, off + 8u64) ?? 0u64)
+        let meta_id: u32 = (prim.read_u32_le(raw, off + 16u64) ?? 0u32)
+        let damage: u32 = (prim.read_u32_le(raw, off + 20u64) ?? 0u32)
+        let max_damage: u32 = (prim.read_u32_le(raw, off + 24u64) ?? 0u32)
+
+        if slot.to_u32() >= ENDER_CHEST_SLOTS {
+            return .None
+        }
+        let bit: u32 = 1u32 << slot.to_u32()
+        if (seen_mask & bit) != 0u32 {
+            return .None
+        }
+        seen_mask = seen_mask | bit
+        if (flags & (~ITEM_PREVIEW_FLAG_MASK)) != 0u16 {
+            return .None
+        }
+        if item_hash == 0u64 || cnt == 0u32 || cnt > MAX_WIRE_STACK_COUNT {
+            return .None
+        }
+        if meta_id == META_ID_INVALID {
+            return .None
+        }
+        if max_damage == 0u32 && damage != 0u32 {
+            return .None
+        }
+        if max_damage > 0u32 && damage > max_damage {
+            return .None
+        }
+        snap.slots[slot.to_u64()] = PreviewItem {
+            slot
+            flags
+            count: cnt.to_i64()
+            item_hash
+            meta_id
+            damage
+            max_damage
+        }
+        i += 1u64
+    }
+    .Some(snap)
+}
+
+// ---------------------------------------------------------------------------
+// Packet codecs (strict exact-length, fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Encodes a `C2SHandshakeStart` packet (12 bytes, zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn encode_c2s_handshake(v: ProtocolVersion) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    let _: bool = prim.write_u32_le(mut out, 0u64, WIRE_MAGIC)
+    let _: bool = prim.write_u32_le(mut out, 4u64, v.major)
+    let _: bool = prim.write_u32_le(mut out, 8u64, v.minor)
+    out
+}
+
+/// Strictly decodes a `C2SHandshakeStart` packet.
+@budget(max_heap_allocs: 0)
+pub fn decode_c2s_handshake(raw: [u8]) -> Option<ProtocolVersion> {
+    if raw.len() != C2S_HANDSHAKE_BYTES {
+        return .None
+    }
+    if (prim.read_u32_le(raw, 0u64) ?? 0u32) != WIRE_MAGIC {
+        return .None
+    }
+    .Some(ProtocolVersion {
+        major: (prim.read_u32_le(raw, 4u64) ?? 0u32)
+        minor: (prim.read_u32_le(raw, 8u64) ?? 0u32)
+    })
+}
+
+/// Encodes a `C2SEnderChestUpdateRequest` packet (4 bytes, zero-alloc, no player ID).
+@budget(max_heap_allocs: 0)
+pub fn encode_c2s_ec_request() -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    let _: bool = prim.write_u32_le(mut out, 0u64, WIRE_MAGIC)
+    out
+}
+
+/// Strictly validates a `C2SEnderChestUpdateRequest` packet.
+@budget(max_heap_allocs: 0)
+pub fn decode_c2s_ec_request(raw: [u8]) -> bool {
+    raw.len() == C2S_EC_REQ_BYTES && (prim.read_u32_le(raw, 0u64) ?? 0u32) == WIRE_MAGIC
+}
+
+/// Encodes an `S2CHandshakeResponse` packet (16 bytes, zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn encode_s2c_handshake(v: ProtocolVersion, server_cfg: ServerConfig) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let _: bool = prim.write_u32_le(mut out, 0u64, WIRE_MAGIC)
+    let _: bool = prim.write_u32_le(mut out, 4u64, v.major)
+    let _: bool = prim.write_u32_le(mut out, 8u64, v.minor)
+    out[12u64] = if server_cfg.client_integration { 1u8 } else { 0u8 }
+    out[13u64] = ec_sync_type_to_u8(server_cfg.ender_chest_sync_type)
+    out[14u64] = 0u8
+    out[15u64] = 0u8
+    out
+}
+
+/// Strictly decodes an `S2CHandshakeResponse` packet (rejects invalid flags/enum/padding).
+@budget(max_heap_allocs: 0)
+pub fn decode_s2c_handshake(raw: [u8]) -> Option<HandshakeResponse> {
+    if raw.len() != S2C_HANDSHAKE_BYTES {
+        return .None
+    }
+    if (prim.read_u32_le(raw, 0u64) ?? 0u32) != WIRE_MAGIC {
+        return .None
+    }
+    let ci_b: u8 = raw[12u64]
+    if ci_b > 1u8 || raw[14u64] != 0u8 || raw[15u64] != 0u8 {
+        return .None
+    }
+    let .Some(sync_type) = ec_sync_type_from_u8(raw[13u64]) else { return .None }
+    .Some(HandshakeResponse {
+        version: ProtocolVersion {
+            major: (prim.read_u32_le(raw, 4u64) ?? 0u32)
+            minor: (prim.read_u32_le(raw, 8u64) ?? 0u32)
+        }
+        server_cfg: ServerConfig {
+            client_integration: ci_b == 1u8
+            ender_chest_sync_type: sync_type
+        }
+    })
+}
+
+/// Encodes an `S2CEnderChestUpdate` packet into `out` (must be at least `S2C_EC_MAX_BYTES`).
+/// Returns total bytes written, or `0` if `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_s2c_ec_update_into(snap: EnderChestSnapshot, mut out: [u8]) -> u64 {
+    if out.len() < S2C_EC_MAX_BYTES {
+        return 0u64
+    }
+    let count: u16 = 0u16
+    let off: u64 = S2C_EC_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < 27u64 {
+        let it: PreviewItem = snap.slots[i]
+        if !preview_item_is_empty(it) {
+            net_encode_slot(mut out, off, i.to_u16(), it)
+            off += EC_SLOT_WIRE_BYTES
+            count += 1u16
+        }
+        i += 1u64
+    }
+    let _: bool = prim.write_u32_le(mut out, 0u64, WIRE_MAGIC)
+    let _: bool = prim.write_u16_le(mut out, 4u64, count)
+    let _: bool = prim.write_u16_le(mut out, 6u64, 0u16)
+    off
+}
+
+/// Strictly decodes an `S2CEnderChestUpdate` packet.
+@budget(max_heap_allocs: 0)
+pub fn decode_s2c_ec_update(raw: [u8]) -> Option<EnderChestSnapshot> {
+    if raw.len() < S2C_EC_HEADER_BYTES || raw.len() > S2C_EC_MAX_BYTES {
+        return .None
+    }
+    if (prim.read_u32_le(raw, 0u64) ?? 0u32) != WIRE_MAGIC {
+        return .None
+    }
+    let count: u16 = (prim.read_u16_le(raw, 4u64) ?? 0u16)
+    let reserved: u16 = (prim.read_u16_le(raw, 6u64) ?? 0u16)
+    if reserved != 0u16 {
+        return .None
+    }
+    net_decode_slots(raw, S2C_EC_HEADER_BYTES, count)
+}
+
+/// Encodes an `EnderChestSnapshot` into a checksummed `"SBEC"` v1 save blob (`out.len() >= CACHE_MAX_BYTES`).
+/// Note: `meta_id` is JVM-session-scoped and stored as `0` in disk cache blobs when `strip_session_meta` is true
+/// so a reloaded JVM never references a stale `ComponentInternBridge` ID.
+@budget(max_heap_allocs: 0)
+pub fn encode_ec_cache_blob_into(snap: EnderChestSnapshot, strip_session_meta: bool, mut out: [u8]) -> u64 {
+    if out.len() < CACHE_MAX_BYTES {
+        return 0u64
+    }
+    let count: u16 = 0u16
+    let off: u64 = CACHE_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < 27u64 {
+        let it: PreviewItem = snap.slots[i]
+        if !preview_item_is_empty(it) {
+            if strip_session_meta {
+                it.meta_id = META_ID_EMPTY
+            }
+            net_encode_slot(mut out, off, i.to_u16(), it)
+            off += EC_SLOT_WIRE_BYTES
+            count += 1u16
+        }
+        i += 1u64
+    }
+    let _: bool = prim.write_u32_le(mut out, 0u64, CACHE_MAGIC)
+    let _: bool = prim.write_u16_le(mut out, 4u64, CACHE_VERSION)
+    let _: bool = prim.write_u16_le(mut out, 6u64, count)
+    let csum: u64 = std.hash.xxh64(out[CACHE_HEADER_BYTES..off], count.to_u64())
+    let _: bool = prim.write_u64_le(mut out, 8u64, csum)
+    off
+}
+
+/// Strictly decodes and verifies the `xxh64` checksum of an `"SBEC"` v1 save blob.
+@budget(max_heap_allocs: 0)
+pub fn decode_ec_cache_blob(raw: [u8]) -> Option<EnderChestSnapshot> {
+    if raw.len() < CACHE_HEADER_BYTES || raw.len() > CACHE_MAX_BYTES {
+        return .None
+    }
+    if (prim.read_u32_le(raw, 0u64) ?? 0u32) != CACHE_MAGIC {
+        return .None
+    }
+    if (prim.read_u16_le(raw, 4u64) ?? 0u16) != CACHE_VERSION {
+        return .None
+    }
+    let count: u16 = (prim.read_u16_le(raw, 6u64) ?? 0u16)
+    if count.to_u32() > ENDER_CHEST_SLOTS {
+        return .None
+    }
+    if raw.len() != CACHE_HEADER_BYTES + count.to_u64() * EC_SLOT_WIRE_BYTES {
+        return .None
+    }
+    let want_csum: u64 = (prim.read_u64_le(raw, 8u64) ?? 0u64)
+    let got_csum: u64 = std.hash.xxh64(raw[CACHE_HEADER_BYTES..raw.len()], count.to_u64())
+    if want_csum != got_csum {
+        return .None
+    }
+    net_decode_slots(raw, CACHE_HEADER_BYTES, count)
+}
+
+// ---------------------------------------------------------------------------
+// Server-side per-player sync tracker (rate-limited, debounced, owner-only)
+// ---------------------------------------------------------------------------
+
+/// Per-player server-side sync record.
+@derive(Copy, Eq)
+pub struct TrackedClient {
+    /// Authoritative `ServerPlayer` entity ID (`!= 0`).
+    pub player_id: u32
+    /// Negotiated client protocol version.
+    pub version: ProtocolVersion
+    /// Whether the client has completed a compatible handshake.
+    pub compatible: bool
+    /// Monotonic ms of the last `S2CEnderChestUpdate` sent to this player.
+    pub last_sent_ms: u64
+    /// Whether at least one `S2CEnderChestUpdate` has been sent.
+    pub has_sent: bool
+    /// Monotonic ms of the last accepted `C2SEnderChestUpdateRequest`.
+    pub last_req_ms: u64
+    /// Whether at least one request was accepted.
+    pub has_req: bool
+    /// Monotonic ms of the last accepted `C2SHandshakeStart`.
+    pub last_handshake_ms: u64
+    /// Whether a debounced `ACTIVE` update is waiting to flush.
+    pub pending_update: bool
+    /// Last observed `PlayerEnderChestContainer` revision counter.
+    pub last_revision: u64
+    /// Last observed player dimension ID (for dimension-change resync).
+    pub last_dim: i32
+    /// Whether `last_dim` has been initialized.
+    pub has_dim: bool
+}
+
+/// Outcome of processing an inbound `C2SHandshakeStart`.
+@derive(Copy, Eq)
+pub enum HandshakeDecision {
+    /// Reject silently (invalid sender, malformed, disabled, rate-limited, or cap reached).
+    Ignore
+    /// Reject incompatible major version and remove client.
+    Incompatible { pub got_major: u32 }
+    /// Send `S2CHandshakeResponse` (and initial `S2CEnderChestUpdate` when `send_initial_ec`).
+    Accept { pub send_initial_ec: bool }
+}
+
+/// Bounded server-side client tracking table.
+pub struct ServerSyncState {
+    /// Tracked players (capped at `MAX_TRACKED_CLIENTS`).
+    pub clients: Vec<TrackedClient>
+}
+
+/// Returns an empty `ServerSyncState`.
+pub fn ServerSyncState.new() -> ServerSyncState {
+    ServerSyncState { clients: Vec.new<TrackedClient>() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn net_find_client(st: ServerSyncState, player_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.clients.len() {
+        if st.clients[i].player_id == player_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `player_id` is a registered, compatible client.
+@budget(max_heap_allocs: 0)
+pub fn server_has_client(st: ServerSyncState, player_id: u32) -> bool {
+    if player_id == 0u32 {
+        return false
+    }
+    if net_find_client(st, player_id) is .Some(i) {
+        st.clients[i].compatible
+    } else {
+        false
+    }
+}
+
+/// Removes `player_id` from `st` (called on `on_player_leave` or incompatible handshake).
+pub fn server_remove_client(mut st: ServerSyncState, player_id: u32) {
+    if net_find_client(st, player_id) is .Some(i) {
+        let last: u64 = st.clients.len() - 1u64
+        if i != last {
+            let tail: TrackedClient = st.clients[last]
+            st.clients[i] = tail
+        }
+        let _: Option<TrackedClient> = try { .Some(st.clients.pop()?) } catch { NotFound { .. } => .None }
+    }
+}
+
+/// Processes a `C2SHandshakeStart` from authoritative `sender_id`.
+/// Rejects `sender_id == 0`, malformed payloads, disabled `client_integration`,
+/// rate-limit violations, and incompatible major protocol versions.
+pub fn server_handle_handshake(
+    mut st: ServerSyncState,
+    server_cfg: ServerConfig,
+    sender_id: u32,
+    raw: [u8],
+    now_ms: u64,
+    initial_dim: i32,
+    initial_rev: u64,
+) -> HandshakeDecision {
+    if sender_id == 0u32 || !server_cfg.client_integration {
+        return .Ignore
+    }
+    let .Some(ver) = decode_c2s_handshake(raw) else {
+        server_remove_client(mut st, sender_id)
+        return .Ignore
+    }
+    if net_find_client(st, sender_id) is .Some(idx) {
+        let cur: TrackedClient = st.clients[idx]
+        if now_ms >= cur.last_handshake_ms && now_ms - cur.last_handshake_ms < HANDSHAKE_MIN_INTERVAL_MS {
+            return .Ignore
+        }
+        if !protocol_is_compatible(ver) {
+            server_remove_client(mut st, sender_id)
+            return .Incompatible { got_major: ver.major }
+        }
+        cur.version = ver
+        cur.compatible = true
+        cur.last_handshake_ms = now_ms
+        cur.last_dim = initial_dim
+        cur.has_dim = true
+        cur.last_revision = initial_rev
+        cur.pending_update = false
+        let send_ec: bool = server_cfg.ender_chest_sync_type != .None
+        if send_ec {
+            cur.last_sent_ms = now_ms
+            cur.has_sent = true
+        }
+        st.clients[idx] = cur
+        return .Accept { send_initial_ec: send_ec }
+    }
+    if !protocol_is_compatible(ver) {
+        return .Incompatible { got_major: ver.major }
+    }
+    if st.clients.len() >= MAX_TRACKED_CLIENTS {
+        return .Ignore
+    }
+    let send_ec: bool = server_cfg.ender_chest_sync_type != .None
+    st.clients.push(TrackedClient {
+        player_id: sender_id
+        version: ver
+        compatible: true
+        last_sent_ms: if send_ec { now_ms } else { 0u64 }
+        has_sent: send_ec
+        last_req_ms: 0u64
+        has_req: false
+        last_handshake_ms: now_ms
+        pending_update: false
+        last_revision: initial_rev
+        last_dim: initial_dim
+        has_dim: true
+    })
+    .Accept { send_initial_ec: send_ec }
+}
+
+/// Validates and rate-limits a `C2SEnderChestUpdateRequest` from `sender_id`.
+/// Returns `true` only when the server should send `sender_id`'s OWN Ender Chest back to `sender_id`.
+@budget(max_heap_allocs: 0)
+pub fn server_handle_ec_request(
+    mut st: ServerSyncState,
+    server_cfg: ServerConfig,
+    sender_id: u32,
+    raw: [u8],
+    now_ms: u64,
+) -> bool {
+    if sender_id == 0u32 || !server_cfg.client_integration || server_cfg.ender_chest_sync_type == .None {
+        return false
+    }
+    if !decode_c2s_ec_request(raw) {
+        return false
+    }
+    let .Some(idx) = net_find_client(st, sender_id) else {
+        return false
+    }
+    let cur: TrackedClient = st.clients[idx]
+    if !cur.compatible {
+        return false
+    }
+    if cur.has_req && now_ms >= cur.last_req_ms && now_ms - cur.last_req_ms < EC_REQ_MIN_INTERVAL_MS {
+        return false
+    }
+    cur.last_req_ms = now_ms
+    cur.has_req = true
+    cur.last_sent_ms = now_ms
+    cur.has_sent = true
+    cur.pending_update = false
+    st.clients[idx] = cur
+    true
+}
+
+/// Observes `player_id`'s current `(revision, dim)` on a server tick and returns `true`
+/// when a debounced `ACTIVE` update or a dimension-change resync should be sent to `player_id`.
+@budget(max_heap_allocs: 0)
+pub fn server_poll_client_sync(
+    mut st: ServerSyncState,
+    server_cfg: ServerConfig,
+    idx: u64,
+    current_rev: u64,
+    current_dim: i32,
+    now_ms: u64,
+) -> bool {
+    if idx >= st.clients.len() {
+        return false
+    }
+    if !server_cfg.client_integration || server_cfg.ender_chest_sync_type == .None {
+        return false
+    }
+    let cur: TrackedClient = st.clients[idx]
+    if !cur.compatible {
+        return false
+    }
+    let dim_changed: bool = cur.has_dim && cur.last_dim != current_dim
+    cur.last_dim = current_dim
+    cur.has_dim = true
+
+    if dim_changed {
+        cur.last_revision = current_rev
+        cur.last_sent_ms = now_ms
+        cur.has_sent = true
+        cur.pending_update = false
+        st.clients[idx] = cur
+        return true
+    }
+
+    if server_cfg.ender_chest_sync_type == .Active {
+        if current_rev != 0u64 && current_rev != cur.last_revision {
+            cur.last_revision = current_rev
+            cur.pending_update = true
+        }
+        if cur.pending_update {
+            let ready: bool = !cur.has_sent || now_ms < cur.last_sent_ms || (now_ms - cur.last_sent_ms) >= EC_DEBOUNCE_MS
+            if ready {
+                cur.pending_update = false
+                cur.last_sent_ms = now_ms
+                cur.has_sent = true
+                st.clients[idx] = cur
+                return true
+            }
+        }
+    }
+    st.clients[idx] = cur
+    false
+}
+
+/// Sends an encoded `S2CEnderChestUpdate` strictly to `player_id` (the owner of `snap`).
+pub fn server_send_ec_update(player_id: u32, snap: EnderChestSnapshot) -> bool needs { marrow.Net } {
+    if player_id == 0u32 {
+        return false
+    }
+    let buf: [u8; 764] = [0u8; 764]
+    let n: u64 = encode_s2c_ec_update_into(snap, mut buf)
+    if n == 0u64 {
+        return false
+    }
+    marrow.Net.send_player(player_id, marrow.channel_hash(CH_S2C_EC_UPDATE), buf[0u64..n])
+}
+
+/// Persists `snap` to `marrow.Save` under `SAVE_KEY_EC_CACHE` (stripping JVM-local `meta_id`).
+pub fn ec_cache_save(snap: EnderChestSnapshot) -> bool needs { marrow.Save } {
+    let buf: [u8; 772] = [0u8; 772]
+    let n: u64 = encode_ec_cache_blob_into(snap, true, mut buf)
+    if n == 0u64 {
+        return false
+    }
+    let ok: bool = marrow.Save.save_blob(SAVE_KEY_EC_CACHE, buf[0u64..n])
+    if ok {
+        marrow.Save.mark_dirty()
+    }
+    ok
+}
+
+/// Loads and validates `EnderChestSnapshot` from `marrow.Save` (`SAVE_KEY_EC_CACHE`).
+/// Returns `.None` when absent, oversized, truncated, or failing checksum verification.
+pub fn ec_cache_load() -> Option<EnderChestSnapshot> needs { marrow.Save } {
+    let buf: [u8; 772] = [0u8; 772]
+    let rc: i64 = marrow.Save.load_blob(SAVE_KEY_EC_CACHE, mut buf)
+    if rc < CACHE_HEADER_BYTES.to_i64() || rc > CACHE_MAX_BYTES.to_i64() {
+        return .None
+    }
+    decode_ec_cache_blob(buf[0u64..rc.to_u64()])
+}

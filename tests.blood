@@ -1,0 +1,1094 @@
+namespace shulkerboxtooltip
+
+// Comprehensive unit, property, security, conservation, SimHost, and
+// zero-allocation (`@budget(max_heap_allocs: 0)`) tests for `shulkerboxtooltip`.
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn tst_rng_next(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = if x == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { x }
+    state
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tst_hot_path_zero_alloc(
+    reg: ProviderRegistry,
+    items: [PreviewItem],
+    mut scratch: [MergedStack],
+    mut pkt_buf: [u8],
+    mut cnt_buf: [u8],
+) -> u64 {
+    let h: u64 = id_hash("minecraft:cyan_shulker_box")
+    let spec_ok: bool = provider_lookup_hash(reg, h).is_some()
+    let n: u64 = merge_inventory_into(items, 27u32, .Separate, .StackSize, mut scratch)
+    let m: PreviewMetrics = compute_preview_metrics(.ShulkerBoxTooltip, .Compact, n.to_u32(), 27u32, 5i32, 9u32, 9u32)
+    let pl: PreviewPlacement = compute_preview_placement(m, .Outside, 600i32, 340i32, 600i32, 320i32, 120i32, 30i32, 610i32, 640i32, 360i32)
+    let _hit: i32 = slot_at_point(m, 10i32, 10i32)
+    let _sel: i32 = next_bundle_scroll_selection(scratch[0u64..n], .Compact, -1.0f64, 0i32, 4u32)
+    let _cn: u64 = format_count_into(1728i64, true, mut cnt_buf)
+    let _rgb: Option<u32> = parse_hex_rgb("#976797")
+    let _hs: [u8; 12] = encode_c2s_handshake(ProtocolVersion.current())
+    let _dec: Option<ProtocolVersion> = decode_c2s_handshake(_hs)
+    let snap: EnderChestSnapshot = EnderChestSnapshot.empty()
+    let en: u64 = encode_s2c_ec_update_into(snap, mut pkt_buf)
+    let _ds: Option<EnderChestSnapshot> = decode_s2c_ec_update(pkt_buf[0u64..en])
+    let lock: SlotLockState = SlotLockState.new()
+    let _ok: bool = slot_lock_update(mut lock, true, 1i32, 2u32, h, 0u32, true, 100i32, 100i32, false, IntRect { x: 0i32, y: 0i32, w: 16i32, h: 16i32 })
+    if spec_ok && pl.x >= 0i32 && pl.y >= 0i32 { n } else { 0u64 }
+}
+
+test "abbreviate_integer_matches_upstream_and_edge_cases" {
+    assert abbreviate_i32(0i32) == "0"
+    assert abbreviate_i32(1i32) == "1"
+    assert abbreviate_i32(64i32) == "64"
+    assert abbreviate_i32(999i32) == "999"
+    assert abbreviate_i32(-999i32) == "-999"
+    assert abbreviate_i32(1_000i32) == "1k"
+    assert abbreviate_i32(1_099i32) == "1k"
+    assert abbreviate_i32(1_200i32) == "1.2k"
+    assert abbreviate_i32(1_728i32) == "1.7k"
+    assert abbreviate_i32(9_999i32) == "9.9k"
+    assert abbreviate_i32(10_000i32) == "10k"
+    assert abbreviate_i32(12_345i32) == "12k"
+    assert abbreviate_i32(999_999i32) == "999k"
+    assert abbreviate_i32(1_000_000i32) == "1M"
+    assert abbreviate_i32(1_250_000i32) == "1.2M"
+    assert abbreviate_i32(10_500_000i32) == "10M"
+    assert abbreviate_i32(999_999_999i32) == "999M"
+    assert abbreviate_i32(1_000_000_000i32) == "1G"
+    assert abbreviate_i32(1_500_000_000i32) == "1.5G"
+    assert abbreviate_i32(2_147_483_647i32) == "2.1G"
+    assert abbreviate_i32(-1_200i32) == "-1.2k"
+    assert abbreviate_i32(-2_147_483_648i32) == "-2G"
+    assert abbreviate_i64(2_500_000_000_000i64) == "2.5T"
+    assert abbreviate_i64(resource.I64_MAX) == "9223P"
+    assert abbreviate_i64(resource.I64_MIN) == "-9223P"
+
+    assert format_slot_count_label(1i64, true) == ""
+    assert format_slot_count_label(1i64, false) == ""
+    assert format_slot_count_label(1_728i64, true) == "1.7k"
+    assert format_slot_count_label(1_728i64, false) == "1728"
+    assert format_slot_count_label(0i64, true) == "0"
+}
+
+test "hex_color_key_packing_and_identifiers" {
+    assert parse_hex_rgb("#976797") == .Some(0x97_6797u32)
+    assert parse_hex_rgb("  #0B4b41 ") == .Some(0x0B_4B41u32)
+    assert parse_hex_rgb("ff") == .Some(0x00_00FFu32)
+    assert parse_hex_rgb("0x12ab34") == .Some(0x12_AB34u32)
+    assert parse_hex_rgb("") is .None
+    assert parse_hex_rgb("#") is .None
+    assert parse_hex_rgb("#1234567") is .None
+    assert parse_hex_rgb("#12345g") is .None
+    assert parse_hex_rgb("-1") is .None
+    assert format_hex_rgb(0x0B_4B41u32) == "#0b4b41"
+    assert format_hex_rgb(0x00_0000u32) == "#000000"
+    assert format_hex_rgb(0xFF_976797u32) == "#976797"
+
+    assert rgb_to_rgba(0x97_6797u32, 0xFFu8) == 0x9767_97FFu32
+    assert tint_rgba(0xFFFF_FFFFu32, 0x97_6797u32) == 0x9767_97FFu32
+    assert tint_rgba(0xC6C6_C680u32, 0xFF_FFFFu32) == 0xC6C6_C680u32
+
+    assert fold_id28(0u64) == 1u32
+    let dh: u64 = id_hash("minecraft:diamond_sword")
+    assert pack_item_key(0u64, 0u32) == 0u64
+    assert pack_item_key(dh, 0u32) == dh
+    assert pack_item_key(dh, META_ID_INVALID) == dh
+    let rich: u64 = pack_item_key(dh, 42u32)
+    let rk: resource.ResourceKey = resource.key_from_bits(rich)
+    assert resource.key_id(rk) == fold_id28(dh)
+    assert resource.key_meta_hash(rk) == 42u32
+
+    assert is_safe_identifier("minecraft:chests/end_city_treasure", 256u64)
+    assert !is_safe_identifier("no_colon", 256u64)
+    assert !is_safe_identifier(":empty_ns", 256u64)
+    assert !is_safe_identifier("ns:", 256u64)
+    assert !is_safe_identifier("a:b:c", 256u64)
+    assert !is_safe_identifier("Bad:Upper", 256u64)
+    assert !is_safe_identifier("minecraft:ok", 4u64)
+
+    // Multi-byte UTF-8 truncation never splits a code point.
+    let jp: str = "あいう"
+    assert truncate_utf8(jp, 4u64) == "あ"
+    assert truncate_utf8(jp, 6u64) == "あい"
+    assert truncate_utf8(jp, 20u64) == "あいう"
+}
+
+test "color_table_all_37_entries_match_mc264" {
+    let t: ColorTable = ColorTable.defaults()
+    assert color_table_get(t, COLOR_DEFAULT) == 0x00FF_FFFFu32
+    assert color_table_get(t, COLOR_ENDER_CHEST) == 0x000B_4B41u32
+    assert color_table_get(t, COLOR_GENERIC_CONTAINER) == 0x00FF_FFFFu32
+    assert color_table_get(t, COLOR_SHULKER_BOX) == 0x0097_6797u32
+    assert color_table_get(t, COLOR_WHITE_SHULKER_BOX) == 0x00F9_FFFEu32
+    assert color_table_get(t, COLOR_ORANGE_SHULKER_BOX) == 0x00F9_8026u32
+    assert color_table_get(t, COLOR_CYAN_SHULKER_BOX) == 0x0026_9C9Cu32
+    assert color_table_get(t, COLOR_BLACK_SHULKER_BOX) == 0x0026_2626u32
+    assert color_table_get(t, COLOR_BUNDLE) == 0x0084_4B2Bu32
+    assert color_table_get(t, COLOR_RED_BUNDLE) == 0x00B0_2E26u32
+    assert color_table_get(t, COLOR_BLACK_BUNDLE) == 0x0026_2626u32
+
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < COLOR_KEY_COUNT {
+        let idx: u8 = i.to_u8()
+        assert seen.insert(color_key_cfg_key(idx))
+        assert !color_key_fallback_label(idx).is_empty()
+        assert !color_key_fallback_label(idx).contains("minecraft.")
+        i += 1u64
+    }
+    assert seen.len() == 37u64
+    assert color_key_find("shulkerboxtooltip:shulker_boxes", "lime_shulker_box") == .Some(COLOR_LIME_SHULKER_BOX)
+    assert color_key_find("shulkerboxtooltip:bundles", "bundle") == .Some(COLOR_BUNDLE)
+    assert color_key_find("shulkerboxtooltip:default", "ender_chest") == .Some(COLOR_ENDER_CHEST)
+    assert color_key_find("shulkerboxtooltip:default", "missing") is .None
+    assert color_key_find("other:cat", "default") is .None
+}
+
+test "key_translation_round_trip_and_display_names" {
+    assert key_to_translation_key(DEFAULT_PREVIEW_KEY) == "key.keyboard.left.shift"
+    assert key_to_translation_key(DEFAULT_FULL_PREVIEW_KEY) == "key.keyboard.left.alt"
+    assert key_to_translation_key(DEFAULT_LOCK_TOOLTIP_KEY) == "key.keyboard.left.control"
+    assert key_display_name(DEFAULT_PREVIEW_KEY) == "Left Shift"
+    assert key_display_name(DEFAULT_FULL_PREVIEW_KEY) == "Left Alt"
+    assert key_display_name(DEFAULT_LOCK_TOOLTIP_KEY) == "Left Control"
+    assert key_display_name(KEY_UNBOUND) == "Not Bound"
+
+    let k: u32 = 65u32
+    while k <= 90u32 {
+        assert key_from_translation_key(key_to_translation_key(k)) == k
+        k += 1u32
+    }
+    k = 48u32
+    while k <= 57u32 {
+        assert key_from_translation_key(key_to_translation_key(k)) == k
+        k += 1u32
+    }
+    k = 290u32
+    while k <= 314u32 {
+        assert key_from_translation_key(key_to_translation_key(k)) == k
+        k += 1u32
+    }
+    k = 340u32
+    while k <= 348u32 {
+        assert key_from_translation_key(key_to_translation_key(k)) == k
+        k += 1u32
+    }
+    assert key_from_translation_key("key.keyboard.unknown") == KEY_UNBOUND
+    assert key_from_translation_key("key.keyboard.f99") == KEY_UNBOUND
+    assert key_from_translation_key("garbage") == KEY_UNBOUND
+    assert key_from_translation_key("key.keyboard.keypad.7") == 327u32
+}
+
+test "provider_registry_all_68_items_and_priority" {
+    let reg: ProviderRegistry = ProviderRegistry.vanilla()
+    assert reg.entries.len() == EXPLICIT_PROVIDER_COUNT
+
+    // Verify sorted order and zero duplicate hashes.
+    let i: u64 = 1u64
+    while i < reg.entries.len() {
+        assert reg.entries[i - 1u64].item_hash < reg.entries[i].item_hash
+        i += 1u64
+    }
+
+    let .Some(sb) = provider_lookup_hash(reg, id_hash("minecraft:shulker_box")) else { assert false
+        return }
+    assert sb.kind == .ShulkerBox && sb.max_inv_size == 27u32 && sb.max_row_size == 9i32 && sb.can_use_loot_tables
+    assert provider_lookup_id28(reg, fold_id28(id_hash("minecraft:purple_shulker_box"))).is_some()
+    assert is_shulker_box_item(reg, id_hash("minecraft:black_shulker_box"))
+    assert !is_shulker_box_item(reg, id_hash("minecraft:chest"))
+
+    // 8 copper chests.
+    assert provider_lookup_hash(reg, id_hash("minecraft:copper_chest")).is_some()
+    assert provider_lookup_hash(reg, id_hash("minecraft:waxed_oxidized_copper_chest")).is_some()
+
+    // Dispenser/dropper 3x3 with loot tables; furnace 3x1 without; brewing stand 5x1 without.
+    let .Some(disp) = provider_lookup_hash(reg, id_hash("minecraft:dispenser")) else { assert false
+        return }
+    assert disp.max_inv_size == 9u32 && disp.max_row_size == 3i32 && disp.can_use_loot_tables
+    let .Some(furn) = provider_lookup_hash(reg, id_hash("minecraft:furnace")) else { assert false
+        return }
+    assert furn.max_inv_size == 3u32 && furn.max_row_size == 3i32 && !furn.can_use_loot_tables
+    let .Some(hop) = provider_lookup_hash(reg, id_hash("minecraft:hopper")) else { assert false
+        return }
+    assert hop.max_inv_size == 5u32 && hop.max_row_size == 5i32 && hop.can_use_loot_tables
+    let .Some(brew) = provider_lookup_hash(reg, id_hash("minecraft:brewing_stand")) else { assert false
+        return }
+    assert brew.max_inv_size == 5u32 && brew.max_row_size == 5i32 && !brew.can_use_loot_tables
+    let .Some(cb) = provider_lookup_hash(reg, id_hash("minecraft:chiseled_bookshelf")) else { assert false
+        return }
+    assert cb.max_inv_size == 6u32 && cb.max_row_size == 3i32 && !cb.can_use_loot_tables
+    let .Some(pot) = provider_lookup_hash(reg, id_hash("minecraft:decorated_pot")) else { assert false
+        return }
+    assert pot.max_inv_size == 1u32 && pot.max_row_size == 1i32 && pot.can_use_loot_tables
+    let .Some(shelf) = provider_lookup_hash(reg, id_hash("minecraft:pale_oak_shelf")) else { assert false
+        return }
+    assert shelf.max_inv_size == 3u32 && shelf.max_row_size == 3i32 && !shelf.can_use_loot_tables
+    let .Some(lec) = provider_lookup_hash(reg, id_hash("minecraft:lectern")) else { assert false
+        return }
+    assert lec.kind == .Lectern && lec.max_inv_size == 1u32
+    let .Some(ec) = provider_lookup_hash(reg, id_hash("minecraft:ender_chest")) else { assert false
+        return }
+    assert ec.kind == .EnderChest && ec.max_inv_size == 27u32 && ec.max_row_size == 0i32 && ec.color_key == COLOR_ENDER_CHEST
+    let .Some(bun) = provider_lookup_hash(reg, id_hash("minecraft:pink_bundle")) else { assert false
+        return }
+    assert bun.kind == .Bundle && bun.max_inv_size == 64u32 && bun.color_key == COLOR_PINK_BUNDLE
+
+    // Generic container fallback covers crafter, campfire, jukebox, and modded containers.
+    let crafter_h: u64 = id_hash("minecraft:crafter")
+    assert provider_lookup_stack(reg, crafter_h, false, true) is .None
+    assert provider_lookup_stack(reg, crafter_h, true, false) is .None
+    let .Some(gen) = provider_lookup_stack(reg, crafter_h, true, true) else { assert false
+        return }
+    assert gen.kind == .GenericContainer && gen.priority == 0i32
+
+    // Priority override: equal/lower loses, higher wins.
+    let low: ProviderSpec = sb
+    low.priority = 500i32
+    low.max_inv_size = 9u32
+    provider_registry_register(mut reg, low)
+    let .Some(after_low) = provider_lookup_hash(reg, sb.item_hash) else { assert false
+        return }
+    assert after_low.max_inv_size == 27u32
+
+    let hi: ProviderSpec = sb
+    hi.priority = 2000i32
+    hi.max_inv_size = 54u32
+    provider_registry_register(mut reg, hi)
+    let .Some(after_hi) = provider_lookup_hash(reg, sb.item_hash) else { assert false
+        return }
+    assert after_hi.max_inv_size == 54u32
+}
+
+test "provider_resolution_loot_safety_modes_and_tooltip_lines" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let reg: ProviderRegistry = ProviderRegistry.vanilla()
+    let cfg: Config = Config.defaults()
+
+    // Preview type matrix.
+    let k_idle: PreviewKeyState = PreviewKeyState.idle()
+    let k_shift: PreviewKeyState = PreviewKeyState { preview_down: true, full_down: false, lock_down: false, lock_hints_enabled: true }
+    let k_both: PreviewKeyState = PreviewKeyState { preview_down: true, full_down: true, lock_down: false, lock_hints_enabled: true }
+    let k_locked: PreviewKeyState = PreviewKeyState { preview_down: true, full_down: false, lock_down: true, lock_hints_enabled: true }
+
+    assert compute_preview_type(cfg, k_idle, true) == .NoPreview
+    assert compute_preview_type(cfg, k_shift, true) == .Compact
+    assert compute_preview_type(cfg, k_both, true) == .Full
+    assert compute_preview_type(cfg, k_both, false) == .Compact
+
+    cfg.preview.swap_modes = true
+    assert compute_preview_type(cfg, k_shift, true) == .Full
+    assert compute_preview_type(cfg, k_both, true) == .Compact
+    cfg.preview.swap_modes = false
+    cfg.preview.always_on = true
+    assert compute_preview_type(cfg, k_idle, true) == .Compact
+    cfg.preview.always_on = false
+
+    // Suppression predicates.
+    assert should_suppress_vanilla_container_tooltip(cfg)
+    cfg.tooltip.tooltip_type = .Vanilla
+    assert !should_suppress_vanilla_container_tooltip(cfg)
+    cfg.tooltip.tooltip_type = .Mod
+    assert !should_suppress_shulker_lore(reg, cfg, id_hash("minecraft:red_shulker_box"))
+    cfg.tooltip.hide_shulker_box_lore = true
+    assert should_suppress_shulker_lore(reg, cfg, id_hash("minecraft:red_shulker_box"))
+    assert !should_suppress_shulker_lore(reg, cfg, id_hash("minecraft:barrel"))
+
+    provide { marrow.SimHost(s) } {
+        // Empty shulker box: no preview, shows "Empty" and no key hint.
+        let m_empty: PreviewStackMeta = PreviewStackMeta.new(id_hash("minecraft:shulker_box"))
+        let .Some(rp_e) = resolve_provider(reg, cfg, m_empty, 0u32) else { assert false
+        return }
+        assert !rp_e.should_display && rp_e.show_tooltip_hints
+        let le: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_e, m_empty, 0u32, k_idle)
+        assert le.len() == 1u64 && le[0u64].body == "Empty"
+
+        // Filled shulker box: hints change with Shift / Alt / Ctrl.
+        let m_full: PreviewStackMeta = PreviewStackMeta.new(id_hash("minecraft:orange_shulker_box"))
+        m_full.flags = META_FLAG_HAS_CONTAINER
+        let .Some(rp_f) = resolve_provider(reg, cfg, m_full, 3u32) else { assert false
+        return }
+        assert rp_f.should_display && rp_f.window_rgb == 0x00F9_8026u32
+        let l0: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_f, m_full, 3u32, k_idle)
+        assert l0.len() == 2u64
+        assert l0[0u64].body == "Contains 3 stack(s)"
+        assert l0[1u64].prefix == "Left Shift: " && l0[1u64].body == "view contents"
+
+        let l1: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_f, m_full, 3u32, k_shift)
+        assert l1.len() == 3u64
+        assert l1[1u64].prefix == "Left Alt+Left Shift: " && l1[1u64].body == "view full contents"
+        assert l1[2u64].prefix == "Left Control: " && l1[2u64].body == "lock tooltip"
+
+        let l2: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_f, m_full, 3u32, k_both)
+        assert l2.len() == 1u64 && l2[0u64].prefix == "Left Control: "
+
+        let l3: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_f, m_full, 3u32, k_locked)
+        assert l3.len() == 2u64
+
+        // `hide_tooltip` suppresses everything.
+        let m_hide: PreviewStackMeta = PreviewStackMeta.new(id_hash("minecraft:shulker_box"))
+        m_hide.flags = META_FLAG_HAS_CONTAINER | META_FLAG_HIDE_TOOLTIP
+        assert resolve_provider(reg, cfg, m_hide, 5u32) is .None
+
+        // Loot-table shulker box NEVER displays preview, even with `should_display: true` override.
+        let m_loot: PreviewStackMeta = PreviewStackMeta.new(id_hash("minecraft:shulker_box"))
+        m_loot.flags = META_FLAG_HAS_CONTAINER | META_FLAG_HAS_LOOT_TABLE
+        m_loot.loot_table_id = "minecraft:chests/end_city_treasure"
+        m_loot.overrides.should_display = .Some(true)
+        let .Some(rp_l) = resolve_provider(reg, cfg, m_loot, 5u32) else { assert false
+        return }
+        assert !rp_l.should_display
+        let ll_hide: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_l, m_loot, 5u32, k_shift)
+        assert ll_hide.len() == 1u64 && ll_hide[0u64].body == "???????"
+
+        cfg.tooltip.loot_table_info_type = .Simple
+        let ll_sim: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_l, m_loot, 5u32, k_shift)
+        assert ll_sim.len() == 1u64 && ll_sim[0u64].body == "Has loot table"
+
+        cfg.tooltip.loot_table_info_type = .Advanced
+        let ll_adv: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_l, m_loot, 5u32, k_shift)
+        assert ll_adv.len() == 2u64 && ll_adv[0u64].body == "Loot Table: " && ll_adv[1u64].body == " minecraft:chests/end_city_treasure"
+
+        // Ender Chest without server integration or cache shows `no_cache`.
+        cfg.server.ender_chest_sync_type = .None
+        let m_ec: PreviewStackMeta = PreviewStackMeta.new(id_hash("minecraft:ender_chest"))
+        let .Some(rp_ec) = resolve_provider(reg, cfg, m_ec, 0u32) else { assert false
+        return }
+        assert !rp_ec.should_display
+        let lec: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_ec, m_ec, 0u32, k_idle)
+        assert lec.len() == 1u64 && lec[0u64].body == "Open your ender chest to enable preview"
+
+        // Bundle: disabled in default Vanilla mode, enabled in VanillaPlus with row size 8.
+        let m_bun: PreviewStackMeta = PreviewStackMeta.new(id_hash("minecraft:bundle"))
+        m_bun.flags = META_FLAG_HAS_BUNDLE
+        m_bun.bundle_size = 15u32
+        m_bun.bundle_selected_index = 14i32
+        let .Some(rp_bv) = resolve_provider(reg, cfg, m_bun, 15u32) else { assert false
+        return }
+        assert !rp_bv.should_display
+        cfg.preview.theme_bundle = .VanillaPlus
+        let .Some(rp_bp) = resolve_provider(reg, cfg, m_bun, 15u32) else { assert false
+        return }
+        assert rp_bp.should_display && rp_bp.theme == .Vanilla && rp_bp.full_row_size == 8u32
+        assert rp_bp.active_slot_count == 15u32 && rp_bp.selected_slot == 14i32
+        let lb: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_bp, m_bun, 15u32, k_idle)
+        assert lb.len() == 1u64 && lb[0u64].body == "view sorted contents"
+
+        // `colored_preview = false` falls back to COLOR_DEFAULT.
+        cfg.colors.colored_preview = false
+        let .Some(rp_nc) = resolve_provider(reg, cfg, m_full, 3u32) else { assert false
+        return }
+        assert rp_nc.window_rgb == 0x00FF_FFFFu32
+    }
+}
+
+test "preview_overrides_json_parser_all_15_fields_and_bounds" {
+    let sample: str = "{\"should_display\":true,\"inventory_max_size\":999,\"active_slot_count\":12,\"selected_slot\":4,\"max_row_size\":6,\"compact_max_row_size\":4,\"full_preview_available\":false,\"show_tooltip_hints\":true,\"tooltip_hint_lang_key\":\"my.compact\",\"full_tooltip_hint_lang_key\":\"my.full\",\"lock_tooltip_hint_lang_key\":\"my.lock\",\"window_color\":{\"category\":\"shulkerboxtooltip:shulker_boxes\",\"id\":\"cyan_shulker_box\"},\"texture\":\"mymod:gui/box\",\"can_insert_items\":true,\"can_extract_items\":false,\"extra\":[1,2,{\"a\":null}]}"
+    let .Some(ov) = parse_preview_overrides_json(sample) else { assert false
+        return }
+    assert ov.should_display == .Some(true)
+    assert ov.inventory_max_size == .Some(MAX_PREVIEW_SLOTS)
+    assert ov.active_slot_count == .Some(12u32)
+    assert ov.selected_slot == .Some(4i32)
+    assert ov.max_row_size == .Some(6i32)
+    assert ov.compact_max_row_size == .Some(4i32)
+    assert ov.full_preview_available == .Some(false)
+    assert ov.show_tooltip_hints == .Some(true)
+    assert ov.tooltip_hint_lang_key == "my.compact"
+    assert ov.full_tooltip_hint_lang_key == "my.full"
+    assert ov.lock_tooltip_hint_lang_key == "my.lock"
+    assert ov.window_color == .Key { idx: COLOR_CYAN_SHULKER_BOX }
+    assert ov.texture == "mymod:gui/box"
+    assert ov.can_insert_items == .Some(true)
+    assert ov.can_extract_items == .Some(false)
+
+    let .Some(ov_rgb) = parse_preview_overrides_json("{\"window_color\": 16711680, \"max_row_size\": \"wrong_type\", \"texture\": \"BAD!\"}") else { assert false
+        return }
+    assert ov_rgb.window_color == .Rgb { rgb: 0x00FF_0000u32 }
+    assert ov_rgb.max_row_size is .None
+    assert ov_rgb.texture == ""
+
+    assert parse_preview_overrides_json("{}").is_some()
+    assert parse_preview_overrides_json("") is .None
+    assert parse_preview_overrides_json("{") is .None
+    assert parse_preview_overrides_json("{} trailing") is .None
+    // Reject deeply nested unknown payloads (depth > 4).
+    assert parse_preview_overrides_json("{\"x\":{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":1}}}}}}") is .None
+    // Reject oversized payloads.
+    let big: Vec<u8> = Vec.filled<u8>(MAX_OVERRIDE_JSON_BYTES + 1u64, 32u8)
+    assert parse_preview_overrides_json(big.view_of()) is .None
+}
+
+test "merge_strategies_ordering_overflow_and_bundle_scroll" {
+    let stone: u64 = id_hash("minecraft:stone")
+    let sword: u64 = id_hash("minecraft:diamond_sword")
+    let apple: u64 = id_hash("minecraft:apple")
+
+    let sw1: PreviewItem = PreviewItem { slot: 5u16, flags: ITEM_PREVIEW_FLAG_GLINT, count: 1i64, item_hash: sword, meta_id: 10u32, damage: 5u32, max_damage: 1561u32 }
+    let sw2: PreviewItem = PreviewItem { slot: 2u16, flags: 0u16, count: 1i64, item_hash: sword, meta_id: 20u32, damage: 99u32, max_damage: 1561u32 }
+    let items: [PreviewItem; 5] = [
+        preview_item_new(0u16, apple, 10i64, 0u32),
+        sw1,
+        sw2,
+        preview_item_new(3u16, stone, 64i64, 0u32),
+        preview_item_new(26u16, stone, 64i64, 0u32),
+    ]
+
+    let sep: Vec<MergedStack> = merge_inventory(items, 27u32, .Separate, .StackSize)
+    assert sep.len() == 4u64
+    assert sep[0u64].item.item_hash == stone && sep[0u64].item.count == 128i64
+    assert sep[1u64].item.item_hash == apple && sep[1u64].item.count == 10i64
+    // Tie-break: lowest first_slot wins (slot 2 before slot 5).
+    assert sep[2u64].first_slot == 2u16 && sep[2u64].item.meta_id == 20u32
+    assert sep[3u64].first_slot == 5u16 && sep[3u64].item.meta_id == 10u32
+
+    let first: Vec<MergedStack> = merge_inventory(items, 27u32, .FirstItem, .PreviewOrder)
+    assert first.len() == 3u64
+    assert first[0u64].item.item_hash == apple
+    assert first[1u64].item.item_hash == sword && first[1u64].item.count == 2i64 && first[1u64].item.meta_id == 20u32
+    assert first[2u64].item.item_hash == stone && first[2u64].item.count == 128i64
+
+    let ign: Vec<MergedStack> = merge_inventory(items, 27u32, .Ignore, .PreviewOrder)
+    assert ign.len() == 3u64
+    assert ign[1u64].item.meta_id == 0u32 && ign[1u64].item.damage == 0u32 && ign[1u64].item.flags == 0u16
+
+    // Saturating addition never overflows.
+    let huge: [PreviewItem; 2] = [
+        preview_item_new(0u16, stone, resource.I64_MAX - 5i64, 0u32),
+        preview_item_new(255u16, stone, 100i64, 0u32),
+    ]
+    let hm: Vec<MergedStack> = merge_inventory(huge, 256u32, .Separate, .StackSize)
+    assert hm.len() == 1u64 && hm[0u64].item.count == resource.I64_MAX
+    assert merged_has_slot(hm[0u64], 0u32) && merged_has_slot(hm[0u64], 255u32) && !merged_has_slot(hm[0u64], 64u32)
+
+    // Bundle scroll selection: full mode walks past 12-item vanilla cap (20 items).
+    let empty_m: [MergedStack; 0] = []
+    assert next_bundle_scroll_selection(empty_m, .Full, -1.0f64, 19i32, 20u32) == 0i32
+    assert next_bundle_scroll_selection(empty_m, .Full, 1.0f64, 0i32, 20u32) == 19i32
+    assert next_bundle_scroll_selection(empty_m, .Full, -1.0f64, 12i32, 20u32) == 13i32
+
+    // Bundle scroll selection: compact mode walks sorted order (stone@1 count 5, apple@0 count 2, sword@2 count 1).
+    let bun_items: [PreviewItem; 3] = [
+        preview_item_new(0u16, apple, 2i64, 0u32),
+        preview_item_new(1u16, stone, 5i64, 0u32),
+        preview_item_new(2u16, sword, 1i64, 0u32),
+    ]
+    let bm: Vec<MergedStack> = merge_inventory(bun_items, 3u32, .Separate, .StackSize)
+    // Virtual order: [1, 0, 2].
+    assert next_bundle_scroll_selection(bm.view_of(), .Compact, -1.0f64, -1i32, 3u32) == 1i32
+    assert next_bundle_scroll_selection(bm.view_of(), .Compact, -1.0f64, 1i32, 3u32) == 0i32
+    assert next_bundle_scroll_selection(bm.view_of(), .Compact, -1.0f64, 0i32, 3u32) == 2i32
+    assert next_bundle_scroll_selection(bm.view_of(), .Compact, -1.0f64, 2i32, 3u32) == 1i32
+    assert find_compact_selected_slot(bm.view_of(), 0i32) == 1i32
+}
+
+test "merge_randomized_count_conservation_property" {
+    let rng: u64 = 0x5342_545F_5345_4544u64
+    let scratch: Vec<MergedStack> = Vec.filled<MergedStack>(64u64, merged_stack_empty())
+    let items: Vec<PreviewItem> = Vec.with_capacity<PreviewItem>(64u64)
+    let trial: u32 = 0u32
+    while trial < 150u32 {
+        items.clear()
+        let n: u64 = (tst_rng_next(mut rng) % 40u64) + 1u64
+        let expected_sum: i64 = 0i64
+        let i: u64 = 0u64
+        while i < n {
+            let slot: u16 = (tst_rng_next(mut rng) % 70u64).to_u16()
+            let hash: u64 = tst_rng_next(mut rng) % 6u64
+            let cnt: i64 = (tst_rng_next(mut rng) % 65u64).to_i64()
+            let meta: u32 = (tst_rng_next(mut rng) % 3u64).to_u32()
+            let it: PreviewItem = preview_item_new(slot, hash, cnt, meta)
+            if !preview_item_is_empty(it) && slot < 64u16 {
+                expected_sum += cnt
+            }
+            items.push(it)
+            i += 1u64
+        }
+        let strat: ItemStackMergingStrategy = match trial % 3u32 { 0u32 => .Separate, 1u32 => .FirstItem, _ => .Ignore }
+        let ord: CompactPreviewOrder = if (trial & 1u32) == 0u32 { .StackSize } else { .PreviewOrder }
+        let mn: u64 = merge_inventory_into(items.view_of(), 64u32, strat, ord, mut scratch.view_of_mut())
+        let got_sum: i64 = 0i64
+        let j: u64 = 0u64
+        while j < mn {
+            got_sum += scratch[j].item.count
+            if j > 0u64 && ord == .StackSize {
+                assert scratch[j - 1u64].item.count >= scratch[j].item.count
+            }
+            if j > 0u64 && ord == .PreviewOrder {
+                assert scratch[j - 1u64].first_slot <= scratch[j].first_slot
+            }
+            j += 1u64
+        }
+        assert got_sum == expected_sum
+        trial += 1u32
+    }
+}
+
+test "layout_metrics_clamping_dual_resolution_and_slot_lock" {
+    let m_sb: PreviewMetrics = compute_preview_metrics(.ShulkerBoxTooltip, .Full, 3u32, 27u32, 26i32, 9u32, 9u32)
+    assert m_sb.width == 176i32 && m_sb.height == 68i32 && m_sb.cols == 9u32 && m_sb.rows == 3u32
+    assert tooltip_reserved_size(m_sb, .Inside) == (176u32, 72u32)
+    assert tooltip_reserved_size(m_sb, .Outside) == (0u32, 0u32)
+
+    let m_hop: PreviewMetrics = compute_preview_metrics(.ShulkerBoxTooltip, .Full, 1u32, 5u32, 0i32, 5u32, 5u32)
+    assert m_hop.width == 104i32 && m_hop.height == 32i32
+    let m_disp: PreviewMetrics = compute_preview_metrics(.ShulkerBoxTooltip, .Full, 1u32, 9u32, 8i32, 3u32, 3u32)
+    assert m_disp.width == 68i32 && m_disp.height == 68i32
+    let m_van: PreviewMetrics = compute_preview_metrics(.Vanilla, .Full, 2u32, 64u32, 5i32, 4u32, 4u32)
+    assert m_van.cols == 4u32 && m_van.rows == 2u32 && m_van.width == 96i32 && m_van.height == 48i32
+
+    // Hit-testing.
+    assert slot_at_point(m_sb, 0i32, 0i32) == -1i32
+    assert slot_at_point(m_sb, 8i32, 8i32) == 0i32
+    assert slot_at_point(m_sb, 26i32, 8i32) == 1i32
+    assert slot_at_point(m_sb, 8i32, 26i32) == 9i32
+    assert slot_at_point(m_sb, 175i32, 67i32) == -1i32
+    assert slot_at_point(m_van, 0i32, 0i32) == 0i32
+    assert slot_at_point(m_van, 25i32, 25i32) == 5i32
+    assert slot_at_point(m_van, 75i32, 25i32) == -1i32
+
+    // Randomized edge-clamping at 1280x720 (640x360 GUI) and 3440x1440 (1146x480 GUI).
+    let rng: u64 = 0x1234_5678_9ABC_DEF0u64
+    let screens: [(i32, i32); 2] = [(640i32, 360i32), (1146i32, 480i32)]
+    let si: u64 = 0u64
+    while si < 2u64 {
+        let (sw, sh): (i32, i32) = screens[si]
+        let t: u32 = 0u32
+        while t < 120u32 {
+            let pos: PreviewPosition = match t % 4u32 { 0u32 => .Inside, 1u32 => .Outside, 2u32 => .OutsideTop, _ => .OutsideBottom }
+            let met: PreviewMetrics = if (t & 4u32) == 0u32 { m_sb } else { m_van }
+            let tx: i32 = (tst_rng_next(mut rng) % (sw + 100i32).to_u64()).to_i32() - 50i32
+            let ty: i32 = (tst_rng_next(mut rng) % (sh + 100i32).to_u64()).to_i32() - 50i32
+            let tw: i32 = 40i32 + (tst_rng_next(mut rng) % 200u64).to_i32()
+            let th: i32 = 20i32 + (tst_rng_next(mut rng) % 300u64).to_i32()
+            let mx: i32 = (tst_rng_next(mut rng) % sw.to_u64()).to_i32()
+            let pl: PreviewPlacement = compute_preview_placement(met, pos, tx, ty + 12i32, tx, ty, tw, th, mx, sw, sh)
+            let ox: i32 = preview_draw_origin_x(met, pl)
+            assert ox >= 0i32 && ox + met.width <= sw
+            assert pl.y >= 0i32 && pl.y + met.height <= sh
+            t += 1u32
+        }
+        // ConfigScreen panel + 20px top tabs also stay strictly inside viewport.
+        let pr: IntRect = config_screen_panel_rect(sw, sh)
+        assert pr.x >= 0i32 && pr.x + pr.w <= sw
+        assert pr.y - 20i32 >= 0i32 && pr.y + pr.h <= sh
+        si += 1u64
+    }
+
+    // Tiny viewport never traps (no negative clamp crash).
+    let tiny: PreviewPlacement = compute_preview_placement(m_sb, .Outside, 10i32, 10i32, 10i32, 10i32, 50i32, 40i32, 20i32, 100i32, 50i32)
+    assert tiny.x == 0i32 && tiny.y == 0i32
+
+    // SlotTooltipLock state machine.
+    let lock: SlotLockState = SlotLockState.new()
+    let r: IntRect = IntRect { x: 20i32, y: 30i32, w: 16i32, h: 16i32 }
+    assert slot_lock_update(mut lock, true, 7i32, 3u32, 111u64, 1u32, true, 120i32, 140i32, false, r)
+    assert slot_lock_is_owned_by(lock, 7i32, 3u32)
+    assert lock.mouse_lock_x == 120i32 && lock.mouse_lock_y == 140i32
+    // Competing slot suppressed.
+    assert !slot_lock_update(mut lock, true, 7i32, 4u32, 222u64, 0u32, true, 200i32, 200i32, false, r)
+    // Same slot stays pinned at original mouse coordinates.
+    assert slot_lock_update(mut lock, true, 7i32, 3u32, 111u64, 1u32, true, 250i32, 260i32, false, r)
+    assert lock.mouse_lock_x == 120i32 && lock.mouse_lock_y == 140i32
+    // Release unlocks.
+    assert slot_lock_update(mut lock, false, 7i32, 3u32, 111u64, 1u32, true, 250i32, 260i32, false, r)
+    assert !lock.locked
+    // Keyboard lock stores rect.
+    assert slot_lock_update(mut lock, true, 7i32, 5u32, 111u64, 0u32, true, 0i32, 0i32, true, r)
+    assert lock.is_keyboard_lock && lock.keyboard_rect == r
+    // Preview becoming unavailable unlocks.
+    assert slot_lock_update(mut lock, true, 7i32, 5u32, 111u64, 0u32, false, 0i32, 0i32, true, r)
+    assert !lock.locked
+}
+
+test "net_codecs_cache_checksum_and_malformed_fuzz" {
+    let hs: [u8; 12] = encode_c2s_handshake(ProtocolVersion { major: 2u32, minor: 3u32 })
+    assert decode_c2s_handshake(hs) == .Some(ProtocolVersion { major: 2u32, minor: 3u32 })
+    assert decode_c2s_handshake(hs[0u64..11u64]) is .None
+    let bad_hs: [u8; 12] = hs
+    bad_hs[0u64] = 0u8
+    assert decode_c2s_handshake(bad_hs) is .None
+
+    let req: [u8; 4] = encode_c2s_ec_request()
+    assert decode_c2s_ec_request(req)
+    assert !decode_c2s_ec_request(req[0u64..3u64])
+    // Trailing spoofed player ID is strictly rejected!
+    let spoof_req: [u8; 8] = [req[0u64], req[1u64], req[2u64], req[3u64], 2u8, 0u8, 0u8, 0u8]
+    assert !decode_c2s_ec_request(spoof_req)
+
+    let sc: ServerConfig = ServerConfig { client_integration: true, ender_chest_sync_type: .Passive }
+    let resp: [u8; 16] = encode_s2c_handshake(ProtocolVersion.current(), sc)
+    let .Some(dr) = decode_s2c_handshake(resp) else { assert false
+        return }
+    assert dr.version == ProtocolVersion.current() && dr.server_cfg == sc
+    let bad_resp: [u8; 16] = resp
+    bad_resp[13u64] = 9u8
+    assert decode_s2c_handshake(bad_resp) is .None
+    let bad_pad: [u8; 16] = resp
+    bad_pad[15u64] = 1u8
+    assert decode_s2c_handshake(bad_pad) is .None
+
+    let snap: EnderChestSnapshot = EnderChestSnapshot.empty()
+    snap.slots[0u64] = PreviewItem { slot: 0u16, flags: ITEM_PREVIEW_FLAG_GLINT, count: 1i64, item_hash: id_hash("minecraft:diamond_pickaxe"), meta_id: 77u32, damage: 10u32, max_damage: 1561u32 }
+    snap.slots[26u64] = preview_item_new(26u16, id_hash("minecraft:ender_pearl"), 16i64, 0u32)
+
+    let buf: [u8; 764] = [0u8; 764]
+    let n: u64 = encode_s2c_ec_update_into(snap, mut buf)
+    assert n == 8u64 + 2u64 * 28u64
+    assert decode_s2c_ec_update(buf[0u64..n]) == .Some(snap)
+    assert decode_s2c_ec_update(buf[0u64..(n - 1u64)]) is .None
+    assert decode_s2c_ec_update(buf[0u64..(n + 1u64)]) is .None
+
+    // Duplicate slot rejected.
+    let dup: [u8; 764] = buf
+    dup[8u64 + 28u64] = 0u8
+    assert decode_s2c_ec_update(dup[0u64..n]) is .None
+    // Slot >= 27 rejected.
+    let oob: [u8; 764] = buf
+    oob[8u64] = 27u8
+    assert decode_s2c_ec_update(oob[0u64..n]) is .None
+    // Count > 99 rejected.
+    let bigc: [u8; 764] = buf
+    bigc[8u64 + 4u64] = 100u8
+    assert decode_s2c_ec_update(bigc[0u64..n]) is .None
+
+    // Cache blob round-trip strips session-local meta_id and catches single-bit corruption.
+    let cbuf: [u8; 772] = [0u8; 772]
+    let cn: u64 = encode_ec_cache_blob_into(snap, true, mut cbuf)
+    let .Some(csnap) = decode_ec_cache_blob(cbuf[0u64..cn]) else { assert false
+        return }
+    assert csnap.slots[0u64].meta_id == 0u32
+    assert csnap.slots[0u64].damage == 10u32
+    assert csnap.slots[26u64].count == 16i64
+    cbuf[20u64] = cbuf[20u64] ^ 1u8
+    assert decode_ec_cache_blob(cbuf[0u64..cn]) is .None
+
+    // EnderChestScreenDetector: translation key prevents anvil-renamed chest spoofing.
+    let g93: u64 = id_hash("minecraft:generic_9x3")
+    assert is_ender_chest_menu(g93, "container.enderchest", "Ender Chest", "Ender Chest")
+    assert !is_ender_chest_menu(g93, "container.chest", "Ender Chest", "Ender Chest")
+    assert is_ender_chest_menu(g93, "", "Ender Chest", "Ender Chest")
+    assert !is_ender_chest_menu(id_hash("minecraft:hopper"), "container.enderchest", "Ender Chest", "Ender Chest")
+
+    // Seeded fuzz of all decoders (zero traps).
+    let rng: u64 = 0xDEAD_BEEF_CAFE_BABEu64
+    let fbuf: [u8; 128] = [0u8; 128]
+    let fi: u32 = 0u32
+    while fi < 300u32 {
+        let flen: u64 = tst_rng_next(mut rng) % 129u64
+        let j: u64 = 0u64
+        while j < flen {
+            fbuf[j] = (tst_rng_next(mut rng) & 0xFFu64).to_u8()
+            j += 1u64
+        }
+        if (fi & 1u32) == 0u32 && flen >= 4u64 {
+            fbuf[0u64] = 0x53u8
+            fbuf[1u64] = 0x42u8
+            fbuf[2u64] = 0x54u8
+            fbuf[3u64] = 0x32u8
+        }
+        let sl: [u8] = fbuf[0u64..flen]
+        let _a = decode_c2s_handshake(sl)
+        let _b = decode_c2s_ec_request(sl)
+        let _c = decode_s2c_handshake(sl)
+        let _d = decode_s2c_ec_update(sl)
+        let _e = decode_ec_cache_blob(sl)
+        fi += 1u32
+    }
+}
+
+test "server_sync_security_rate_limit_debounce_and_isolation" {
+    let st: ServerSyncState = ServerSyncState.new()
+    let active_cfg: ServerConfig = ServerConfig { client_integration: true, ender_chest_sync_type: .Active }
+    let passive_cfg: ServerConfig = ServerConfig { client_integration: true, ender_chest_sync_type: .Passive }
+    let none_cfg: ServerConfig = ServerConfig { client_integration: true, ender_chest_sync_type: .None }
+    let off_cfg: ServerConfig = ServerConfig { client_integration: false, ender_chest_sync_type: .Active }
+
+    let hs2: [u8; 12] = encode_c2s_handshake(ProtocolVersion.current())
+    let hs1: [u8; 12] = encode_c2s_handshake(ProtocolVersion { major: 1u32, minor: 0u32 })
+    let req: [u8; 4] = encode_c2s_ec_request()
+
+    // sender_id == 0 and disabled client_integration rejected.
+    assert server_handle_handshake(mut st, active_cfg, 0u32, hs2, 1000u64, 0i32, 1u64) == .Ignore
+    assert server_handle_handshake(mut st, off_cfg, 10u32, hs2, 1000u64, 0i32, 1u64) == .Ignore
+    // Incompatible major rejected.
+    assert server_handle_handshake(mut st, active_cfg, 10u32, hs1, 1000u64, 0i32, 1u64) == .Incompatible { got_major: 1u32 }
+    assert !server_has_client(st, 10u32)
+
+    // Unregistered player cannot request EC update.
+    assert !server_handle_ec_request(mut st, active_cfg, 10u32, req, 1000u64)
+
+    // Valid handshake for player 10 and player 20.
+    assert server_handle_handshake(mut st, active_cfg, 10u32, hs2, 1000u64, 0i32, 1u64) == .Accept { send_initial_ec: true }
+    assert server_handle_handshake(mut st, none_cfg, 20u32, hs2, 1000u64, 0i32, 1u64) == .Accept { send_initial_ec: false }
+    // Rate-limited repeat handshake within 1000 ms.
+    assert server_handle_handshake(mut st, active_cfg, 10u32, hs2, 1500u64, 0i32, 1u64) == .Ignore
+
+    // EC request gated by sync type and 500 ms rate limit.
+    assert !server_handle_ec_request(mut st, none_cfg, 10u32, req, 2000u64)
+    assert server_handle_ec_request(mut st, passive_cfg, 10u32, req, 2000u64)
+    assert !server_handle_ec_request(mut st, passive_cfg, 10u32, req, 2400u64)
+    assert server_handle_ec_request(mut st, passive_cfg, 10u32, req, 2500u64)
+
+    // Active debounce: revision bumps at 2700 ms (200 ms after last send at 2500), waits until 3500 ms.
+    assert !server_poll_client_sync(mut st, active_cfg, 0u64, 2u64, 0i32, 2700u64)
+    assert !server_poll_client_sync(mut st, active_cfg, 0u64, 3u64, 0i32, 3400u64)
+    assert server_poll_client_sync(mut st, active_cfg, 0u64, 3u64, 0i32, 3500u64)
+    assert !server_poll_client_sync(mut st, active_cfg, 0u64, 3u64, 0i32, 5000u64)
+
+    // Passive mode ignores revision bumps, but resyncs on dimension change.
+    assert !server_poll_client_sync(mut st, passive_cfg, 0u64, 4u64, 0i32, 6000u64)
+    assert server_poll_client_sync(mut st, passive_cfg, 0u64, 4u64, -1i32, 6100u64)
+
+    // Player leave removes only that player.
+    server_remove_client(mut st, 10u32)
+    assert !server_has_client(st, 10u32)
+    assert server_has_client(st, 20u32)
+}
+
+test "config_round_trip_and_corrupt_fallback_on_simhost" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    provide { marrow.SimHost(s) } {
+        let cfg: Config = Config.defaults()
+        cfg.preview.enable = false
+        cfg.preview.swap_modes = true
+        cfg.preview.always_on = true
+        cfg.preview.compact_preview_nbt_behavior = .FirstItem
+        cfg.preview.compact_preview_order = .PreviewOrder
+        cfg.preview.default_max_row_size = 12i32
+        cfg.preview.server_integration = false
+        cfg.preview.theme = .Vanilla
+        cfg.preview.theme_bundle = .ShulkerBoxTooltip
+        cfg.preview.position = .OutsideBottom
+        cfg.preview.short_item_counts = false
+        cfg.preview.generic_container_preview = false
+        cfg.tooltip.show_key_hints = false
+        cfg.tooltip.tooltip_type = .None
+        cfg.tooltip.loot_table_info_type = .Advanced
+        cfg.tooltip.hide_shulker_box_lore = true
+        cfg.colors.colored_preview = false
+        color_table_set(mut cfg.colors.palette, COLOR_SHULKER_BOX, 0x0012_3456u32)
+        color_table_set(mut cfg.colors.palette, COLOR_BLACK_BUNDLE, 0x00AB_CDEFu32)
+        cfg.controls.preview_key = marrow.KEY_V
+        cfg.controls.full_preview_key = KEY_UNBOUND
+        cfg.controls.lock_tooltip_key = marrow.KEY_RIGHT_CONTROL
+        cfg.server.client_integration = false
+        cfg.server.ender_chest_sync_type = .Passive
+
+        assert config_save(cfg)
+        let loaded: Config = config_load()
+        assert loaded == cfg
+
+        // Invalid config refused by config_save; corrupt entries fall back cleanly on load.
+        let bad: Config = cfg
+        bad.preview.default_max_row_size = 0i32
+        assert !config_save(bad)
+        marrow.Save.cfg_set("preview.default_max_row_size", "-7")
+        marrow.Save.cfg_set("preview.theme", "BOGUS")
+        marrow.Save.cfg_set("colors.shulker_boxes.shulker_box", "#zzzzzz")
+        let healed: Config = config_load()
+        assert healed.preview.default_max_row_size == 9i32
+        assert healed.preview.theme == .ShulkerBoxTooltip
+        assert color_table_get(healed.colors.palette, COLOR_SHULKER_BOX) == 0x0097_6797u32
+        assert healed.controls.full_preview_key == KEY_UNBOUND
+
+        // Preserving remote server-synced fields on save.
+        let remote_srv: ServerConfig = ServerConfig { client_integration: true, ender_chest_sync_type: .None }
+        let merged: Config = apply_saved_preserving_server_sync(Config.defaults(), remote_srv, true)
+        assert merged.server == remote_srv
+        assert config_requires_restart(Config.defaults(), cfg)
+        assert !config_requires_restart(Config.defaults(), Config.defaults())
+    }
+}
+
+test "renderer_and_lifecycle_hooks_and_config_screen_on_simhost" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = 640i32
+        st.viewport_h = 360i32
+        st.monotonic_ns = 5_000_000_000u64
+        // Override one localization key to verify Assets.localize takes precedence.
+        st.locale.insert(marrow.channel_hash("container.shulkerbox.empty"), std.bytes.of_str("Vide"))
+    })
+
+    provide { marrow.SimHost(s) } {
+        assert tr("container.shulkerbox.empty") == "Vide"
+        assert tr("shulkerboxtooltip.hint.compact") == "view contents"
+        assert tr_color_key(COLOR_ENDER_CHEST) == "Ender Chest"
+
+        // Render preview pipeline (mod theme, compact, 1.2k badge, hover hit, depth cap).
+        let live: LiveState = LiveState.new()
+        live.keys.preview_down = true
+        let meta: PreviewStackMeta = PreviewStackMeta.new(id_hash("minecraft:red_shulker_box"))
+        meta.flags = META_FLAG_HAS_CONTAINER
+        let items: [PreviewItem; 3] = [
+            preview_item_new(0u16, id_hash("minecraft:cobblestone"), 1200i64, 0u32),
+            preview_item_new(1u16, id_hash("minecraft:diamond"), 1i64, 0u32),
+            preview_item_new(4u16, id_hash("minecraft:diamond_sword"), 1i64, 9u32),
+        ]
+        let dr: PreviewDrawResult = render_preview_for_stack(mut live, meta, items, 100i32, 100i32, 100i32, 80i32, 120i32, 20i32, 110i32, 110i32, 640i32, 360i32, 0u32)
+        assert dr.drawn && dr.hovered_slot == 0i32 && dr.hovered_item.count == 1200i64
+        // Depth cap blocks infinite nested container recursion.
+        let dr_deep: PreviewDrawResult = render_preview_for_stack(mut live, meta, items, 100i32, 100i32, 100i32, 80i32, 120i32, 20i32, 110i32, 110i32, 640i32, 360i32, MAX_NESTED_DEPTH)
+        assert !dr_deep.drawn
+
+        // Full lifecycle hooks.
+        on_init()
+        on_client_tick()
+
+        // Push a valid C2S handshake from player 42 and a spoofed one from sender 0.
+        let hs: [u8; 12] = encode_c2s_handshake(ProtocolVersion.current())
+        marrow.sim_push_packet(s, marrow.channel_hash(CH_C2S_HANDSHAKE), 0u32, hs)
+        marrow.sim_push_packet(s, marrow.channel_hash(CH_C2S_HANDSHAKE), 42u32, hs)
+        on_net_c2s()
+
+        // Push S2C handshake + S2C EC update and verify cache survives on_world_load.
+        let s2c_hs: [u8; 16] = encode_s2c_handshake(ProtocolVersion.current(), ServerConfig { client_integration: true, ender_chest_sync_type: .Passive })
+        marrow.sim_push_packet(s, marrow.channel_hash(CH_S2C_HANDSHAKE), 0u32, s2c_hs)
+        let ec_snap: EnderChestSnapshot = EnderChestSnapshot.empty()
+        ec_snap.slots[3u64] = preview_item_new(3u16, id_hash("minecraft:nether_star"), 2i64, 55u32)
+        let ec_buf: [u8; 764] = [0u8; 764]
+        let ec_n: u64 = encode_s2c_ec_update_into(ec_snap, mut ec_buf)
+        marrow.sim_push_packet(s, marrow.channel_hash(CH_S2C_EC_UPDATE), 0u32, ec_buf[0u64..ec_n])
+        on_net_s2c()
+
+        // Unrelated client command is NOT cancelled; `/sbt` opens ConfigScreen and IS cancelled.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.current_command_text = "gamemode survival"
+            st.event_cancelled = false
+        })
+        on_client_command()
+        let cancelled_other: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| st.event_cancelled)
+        assert !cancelled_other
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.current_command_text = "/shulkerboxtooltip config"
+            st.event_cancelled = false
+        })
+        on_client_command()
+        let cancelled_sbt: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| st.event_cancelled)
+        assert cancelled_sbt
+
+        // Render ConfigScreen, toggle `always_on`, and verify all 5 tabs render cleanly.
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, "sbt.cfg.p.always")
+        on_hud_2d()
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, "sbt.cfg.tab.2")
+        on_hud_2d()
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, "sbt.cfg.tab.3")
+        on_hud_2d()
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, "sbt.cfg.tab.4")
+        on_hud_2d()
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, "sbt.cfg.save")
+        on_hud_2d()
+        assert config_load().preview.always_on
+
+        // Verify `on_world_load` clears any open ConfigScreen (no ghost screen) and reloads EC cache.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.current_command_text = "sbt"
+        })
+        on_client_command()
+        on_world_load()
+        marrow.sim_advance_frame(s)
+        on_hud_2d()
+        let ghost_draws: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
+        assert ghost_draws == 0u64
+
+        let .Some(reloaded_ec) = ec_cache_load() else { assert false
+        return }
+        assert reloaded_ec.slots[3u64].count == 2i64 && reloaded_ec.slots[3u64].meta_id == 0u32
+
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        on_shutdown()
+    }
+
+    // Verify only player 42 received S2C handshake (never sender 0).
+    let s2c_count: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| {
+        let ch: u64 = marrow.channel_hash(CH_S2C_HANDSHAKE)
+        let c: u32 = 0u32
+        let i: u64 = 0u64
+        while i < st.sent.len() {
+            if st.sent[i].channel == ch {
+                c += 1u32
+            }
+            i += 1u64
+        }
+        c
+    })
+    assert s2c_count == 1u32
+}
+
+test "config_screen_validation_key_capture_and_two_step_escape" {
+    let cs: ConfigScreenState = ConfigScreenState.new()
+    config_screen_open(mut cs, Config.defaults())
+    assert !config_screen_is_dirty(cs) && config_screen_is_valid(cs)
+
+    // Invalid row size & hex color block save.
+    config_screen_set_row_size_text(mut cs, "0")
+    config_screen_set_color_text(mut cs, COLOR_SHULKER_BOX, "#xyz")
+    assert config_screen_error_count(cs) == 2u32
+    assert config_screen_request_save(mut cs) == .None
+    config_screen_set_row_size_text(mut cs, "9")
+    config_screen_set_color_text(mut cs, COLOR_SHULKER_BOX, "#976797")
+    assert config_screen_is_valid(cs) && !config_screen_is_dirty(cs)
+
+    // Key capture: Escape unbinds without closing; normal key binds.
+    cs.capturing = .Preview
+    assert config_screen_handle_escape(mut cs) == .None
+    assert cs.capturing == .None && cs.editing.controls.preview_key == KEY_UNBOUND
+    cs.capturing = .Preview
+    assert config_screen_apply_captured_key(mut cs, marrow.KEY_G)
+    assert cs.editing.controls.preview_key == marrow.KEY_G
+
+    // Two-step Escape: first blurs text box, second opens discard modal, third dismisses modal.
+    cs.text_focused = true
+    assert config_screen_handle_escape(mut cs) == .None
+    assert !cs.text_focused && cs.blur_pending && cs.modal == .None
+    assert config_screen_handle_escape(mut cs) == .None
+    assert cs.modal == .ConfirmDiscard
+    assert config_screen_handle_escape(mut cs) == .None
+    assert cs.modal == .None
+
+    // Restart-required option triggers SaveAndShowRestart.
+    cs.editing.preview.server_integration = false
+    assert config_screen_request_save(mut cs) == .SaveAndShowRestart
+    assert cs.modal == .RestartRequired
+    assert config_screen_handle_escape(mut cs) == .Close
+}
+
+test "hot_paths_zero_heap_allocs" {
+    let reg: ProviderRegistry = ProviderRegistry.vanilla()
+    let items: [PreviewItem; 4] = [
+        preview_item_new(0u16, id_hash("minecraft:stone"), 64i64, 0u32),
+        preview_item_new(1u16, id_hash("minecraft:stone"), 64i64, 0u32),
+        preview_item_new(2u16, id_hash("minecraft:dirt"), 12i64, 0u32),
+        preview_item_new(3u16, id_hash("minecraft:diamond"), 3i64, 7u32),
+    ]
+    let scratch: [MergedStack; 27] = [merged_stack_empty(); 27]
+    let pkt_buf: [u8; 764] = [0u8; 764]
+    let cnt_buf: [u8; 24] = [0u8; 24]
+    let n: u64 = tst_hot_path_zero_alloc(reg, items, mut scratch, mut pkt_buf, mut cnt_buf)
+    assert n == 3u64
+}
+test "renderer_full_vanilla_inner_and_selected_tooltips_and_extra_hooks" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = 1146i32
+        st.viewport_h = 480i32
+        st.monotonic_ns = 10_000_000_000u64
+    })
+
+    provide { marrow.SimHost(s) } {
+        let live: LiveState = LiveState.new()
+        live.keys.preview_down = true
+        live.keys.full_down = true
+        live.active_cfg.preview.position = .Outside
+        live.active_cfg.preview.theme_bundle = .VanillaPlus
+
+        // Full-mode bundle in VanillaPlus theme with selected item + outside tooltip plate.
+        let bm: PreviewStackMeta = PreviewStackMeta.new(id_hash("minecraft:blue_bundle"))
+        bm.flags = META_FLAG_HAS_BUNDLE
+        bm.bundle_size = 3u32
+        bm.bundle_selected_index = 1i32
+        let bitems: [PreviewItem; 3] = [
+            preview_item_new(0u16, id_hash("minecraft:apple"), 4i64, 0u32),
+            preview_item_new(1u16, id_hash("minecraft:emerald"), 12i64, 0u32),
+            preview_item_new(2u16, id_hash("minecraft:gold_ingot"), 1i64, 0u32),
+        ]
+        let dr: PreviewDrawResult = render_preview_for_stack(mut live, bm, bitems, 1100i32, 440i32, 1100i32, 420i32, 100i32, 24i32, 1100i32, 440i32, 1146i32, 480i32, 0u32)
+        assert dr.drawn && dr.selected_item.item_hash == id_hash("minecraft:emerald")
+        assert dr.origin_x >= 0i32 && dr.origin_x + 72i32 <= 1146i32
+
+        // Inner & selected-item tooltips draw cleanly.
+        let lines: [TooltipLine; 2] = [
+            tooltip_line_plain("Diamond Sword", 0x55FF_FFFFu32),
+            tooltip_line_plain("Sharpness V", RGBA_GRAY),
+        ]
+        draw_inner_item_tooltip(lines, 1140i32, 470i32, 1146i32, 480i32)
+        let pl: PreviewPlacement = PreviewPlacement { x: 200i32, y: 200i32, viewport_w: 96i32, viewport_h: 24i32, tooltip_top_x: 200i32, tooltip_top_y: 180i32, resolved_position: .OutsideBottom, placed_on_side: false }
+        draw_selected_item_tooltip("Emerald", RGBA_WHITE, pl, 1146i32, 480i32)
+
+        // Full-mode mod-theme bundle with inactive slots (3 active of 64).
+        marrow.sim_advance_frame(s)
+        live.active_cfg.preview.theme_bundle = .ShulkerBoxTooltip
+        let dr_mod: PreviewDrawResult = render_preview_for_stack(mut live, bm, bitems, 50i32, 50i32, 50i32, 30i32, 100i32, 20i32, 0i32, 0i32, 1146i32, 480i32, 0u32)
+        assert dr_mod.drawn
+        let ns_count: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
+        // 1 outer panel + 64 recessed 18x18 slots = 65 nine-slice draws.
+        assert ns_count == 65u64
+
+        // Passive hover triggers EC request once per stack and respects rate limit.
+        live.active_cfg.server.ender_chest_sync_type = .Passive
+        let ec_h: u64 = id_hash("minecraft:ender_chest")
+        assert client_on_hover_stack(mut live, ec_h, 0u32, .EnderChest, 1000u64)
+        assert !client_on_hover_stack(mut live, ec_h, 0u32, .EnderChest, 1200u64)
+        assert !client_on_hover_stack(mut live, ec_h, 1u32, .EnderChest, 1200u64)
+        assert client_on_hover_stack(mut live, ec_h, 2u32, .EnderChest, 1600u64)
+
+        // server_send_ec_update rejects player 0 and sends only to target owner.
+        assert !server_send_ec_update(0u32, EnderChestSnapshot.empty())
+        assert server_send_ec_update(7u32, EnderChestSnapshot.empty())
+
+        // Exercise on_player_join, on_server_tick, on_player_leave, on_config_reload, and on_input.
+        on_init()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.current_event.player_id = 7u32
+        })
+        on_player_join()
+        on_server_tick()
+        on_player_leave()
+        on_config_reload()
+        marrow.sim_set_key(s, marrow.KEY_LEFT_SHIFT, true)
+        on_input()
+        // Open ConfigScreen and verify Escape closes clean screen.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.current_command_text = "/sbt"
+            st.event_cancelled = false
+        })
+        on_client_command()
+        marrow.sim_advance_frame(s)
+        marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+        on_input()
+        marrow.sim_advance_frame(s)
+        on_hud_2d()
+        let after_esc: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
+        assert after_esc == 0u64
+
+        // Deferred open when ChatScreen is still active during on_client_command.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.gui_screen_open = true
+            st.current_command_text = "sbt"
+        })
+        on_client_command()
+        marrow.sim_advance_frame(s)
+        on_hud_2d()
+        let while_chat: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
+        assert while_chat == 0u64
+        // Once ChatScreen closes, next tick/frame opens MarrowScreen + ConfigScreen.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.gui_screen_open = false
+        })
+        on_client_tick()
+        marrow.sim_advance_frame(s)
+        on_hud_2d()
+        let after_chat: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
+        assert after_chat > 0u64
+        on_shutdown()
+    }
+}

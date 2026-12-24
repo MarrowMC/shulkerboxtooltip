@@ -1,0 +1,839 @@
+namespace shulkerboxtooltip
+
+// Unofficial Marrow port of MisterPeModder/ShulkerBoxTooltip (v5.4.4+26.4, MIT).
+// Core types, constants, integer abbreviation, hex color helpers, and item-key packing.
+
+/// Canonical Marrow mod identifier and Minecraft resource namespace.
+pub const MOD_ID: str = "shulkerboxtooltip"
+
+/// Human-readable mod display name.
+pub const MOD_NAME: str = "Shulker Box Tooltip"
+
+/// Upstream ShulkerBoxTooltip version this port targets for parity.
+pub const UPSTREAM_VERSION: str = "5.4.4+26.4"
+
+/// Network protocol major version (different majors are always incompatible).
+pub const PROTOCOL_MAJOR: u32 = 2u32
+
+/// Network protocol minor version (different minors remain compatible).
+pub const PROTOCOL_MINOR: u32 = 0u32
+
+/// Local Marrow screen identifier used by the native configuration screen (`"SB"`).
+pub const CONFIG_SCREEN_ID: u16 = 0x5342u16
+
+/// Hard upper bound on slots inspected or rendered in any single container preview.
+pub const MAX_PREVIEW_SLOTS: u32 = 256u32
+
+/// Hard upper bound on `default_max_row_size` and overridden row sizes.
+pub const MAX_ROW_SIZE_CAP: u32 = 64u32
+
+/// Hard upper bound on nested preview recursion depth when inspecting locked previews.
+pub const MAX_NESTED_DEPTH: u32 = 4u32
+
+/// Vanilla player Ender Chest slot count.
+pub const ENDER_CHEST_SLOTS: u32 = 27u32
+
+/// Vanilla bundle maximum slot count used by `BundlePreviewProvider`.
+pub const BUNDLE_MAX_SLOTS: u32 = 64u32
+
+/// Maximum accepted single-slot stack count in wire packets and cache blobs.
+pub const MAX_WIRE_STACK_COUNT: u32 = 99u32
+
+/// Maximum UTF-8 bytes retained for a loot table identifier string.
+pub const MAX_LOOT_TABLE_BYTES: u64 = 256u64
+
+/// Maximum UTF-8 bytes retained for an overridden translation key or texture identifier.
+pub const MAX_OVERRIDE_STR_BYTES: u64 = 128u64
+
+/// Sentinel `meta_id` representing an invalid or rejected component patch.
+pub const META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// Sentinel `meta_id` representing an empty (default) component patch.
+pub const META_ID_EMPTY: u32 = 0u32
+
+/// `PreviewItem.flags` bit 0: item renders with enchantment glint (`ItemStack.hasFoil`).
+pub const ITEM_PREVIEW_FLAG_GLINT: u16 = 1u16 << 0u16
+
+/// `PreviewItem.flags` bit 1: item has `minecraft:unbreakable`.
+pub const ITEM_PREVIEW_FLAG_UNBREAKABLE: u16 = 1u16 << 1u16
+
+/// `PreviewItem.flags` bit 2: item itself carries `minecraft:container`.
+pub const ITEM_PREVIEW_FLAG_HAS_CONTAINER: u16 = 1u16 << 2u16
+
+/// `PreviewItem.flags` bit 3: item itself carries `minecraft:bundle_contents`.
+pub const ITEM_PREVIEW_FLAG_HAS_BUNDLE: u16 = 1u16 << 3u16
+
+/// `PreviewItem.flags` bit 4: item carries `minecraft:container_loot`.
+pub const ITEM_PREVIEW_FLAG_HAS_LOOT_TABLE: u16 = 1u16 << 4u16
+
+/// `PreviewItem.flags` bit 5: item sets `minecraft:tooltip_display.hide_tooltip`.
+pub const ITEM_PREVIEW_FLAG_HIDE_TOOLTIP: u16 = 1u16 << 5u16
+
+/// Bitmask of all valid `PreviewItem.flags` bits.
+pub const ITEM_PREVIEW_FLAG_MASK: u16 = 0x003Fu16
+
+/// `PreviewStackMeta.flags` bit 0: `minecraft:container` component is present.
+pub const META_FLAG_HAS_CONTAINER: u32 = 1u32 << 0u32
+
+/// `PreviewStackMeta.flags` bit 1: `minecraft:bundle_contents` component is present.
+pub const META_FLAG_HAS_BUNDLE: u32 = 1u32 << 1u32
+
+/// `PreviewStackMeta.flags` bit 2: `minecraft:container_loot` component is present.
+pub const META_FLAG_HAS_LOOT_TABLE: u32 = 1u32 << 2u32
+
+/// `PreviewStackMeta.flags` bit 3: `minecraft:block_entity_data` component is present.
+pub const META_FLAG_HAS_BLOCK_ENTITY_DATA: u32 = 1u32 << 3u32
+
+/// `PreviewStackMeta.flags` bit 4: `minecraft:tooltip_display` hides the tooltip.
+pub const META_FLAG_HIDE_TOOLTIP: u32 = 1u32 << 4u32
+
+/// `PreviewStackMeta.flags` bit 5: `minecraft:custom_data` component is present.
+pub const META_FLAG_HAS_CUSTOM_DATA: u32 = 1u32 << 5u32
+
+/// Vanilla Minecraft gold text color (`#FFAA00`) in packed `0xRRGGBBAA`.
+pub const RGBA_GOLD: u32 = 0xFFAA_00FFu32
+
+/// Vanilla Minecraft white text color (`#FFFFFF`) in packed `0xRRGGBBAA`.
+pub const RGBA_WHITE: u32 = 0xFFFF_FFFFu32
+
+/// Vanilla Minecraft gray text color (`#AAAAAA`) in packed `0xRRGGBBAA`.
+pub const RGBA_GRAY: u32 = 0xAAAA_AAFFu32
+
+/// Vanilla Minecraft dark gray text color (`#555555`) in packed `0xRRGGBBAA`.
+pub const RGBA_DARK_GRAY: u32 = 0x5555_55FFu32
+
+/// Vanilla Minecraft red text color (`#FF5555`) in packed `0xRRGGBBAA`.
+pub const RGBA_RED: u32 = 0xFF55_55FFu32
+
+/// Vanilla Minecraft yellow text color (`#FFFF55`) in packed `0xRRGGBBAA`.
+pub const RGBA_YELLOW: u32 = 0xFFFF_55FFu32
+
+/// Active preview display mode (matches upstream `PreviewType`).
+@derive(Copy, Eq)
+pub enum PreviewType {
+    /// Do not display a preview window.
+    NoPreview
+    /// Merge matching stacks and display compact grid with aggregated counts.
+    Compact
+    /// Display the exact slot-by-slot container grid.
+    Full
+}
+
+/// Visual theme used for container preview windows (matches upstream `Theme`).
+@derive(Copy, Eq)
+pub enum Theme {
+    /// ShulkerBoxTooltip's tinted 9-slice stone container window (`18x18` slots).
+    ShulkerBoxTooltip
+    /// Vanilla bundle-style preview grid (`24x24` slots).
+    Vanilla
+}
+
+/// Visual theme used for bundle preview windows (matches upstream `BundleTheme`).
+@derive(Copy, Eq)
+pub enum BundleTheme {
+    /// ShulkerBoxTooltip's tinted 9-slice stone container window.
+    ShulkerBoxTooltip
+    /// Fully disable ShulkerBoxTooltip's changes to bundles (default).
+    Vanilla
+    /// Vanilla bundle style with unlimited item count, scroll selection, and locking.
+    VanillaPlus
+}
+
+/// Position of the preview window relative to the hovered item tooltip.
+@derive(Copy, Eq)
+pub enum PreviewPosition {
+    /// Embedded inside the item tooltip frame (default).
+    Inside
+    /// Outside the tooltip, choosing bottom or top (or side) to stay on screen.
+    Outside
+    /// Prefer above the item tooltip, falling back to side/clamp at screen edges.
+    OutsideTop
+    /// Prefer below the item tooltip, falling back to side/clamp at screen edges.
+    OutsideBottom
+}
+
+/// How compact mode merges stacks with the same item ID and different components.
+@derive(Copy, Eq)
+pub enum ItemStackMergingStrategy {
+    /// Ignore component data and strip components on the displayed merged stack.
+    Ignore
+    /// Merge regardless of components and display the first stack's components.
+    FirstItem
+    /// Keep stacks with different component data in separate slots (default).
+    Separate
+}
+
+/// Ordering strategy for compact preview slots (matches upstream `CompactPreviewOrder`).
+@derive(Copy, Eq)
+pub enum CompactPreviewOrder {
+    /// Sort by total stack count descending, breaking ties by first slot ascending.
+    StackSize
+    /// Preserve first-seen slot order from the container inventory.
+    PreviewOrder
+}
+
+/// Text tooltip style for container items (matches upstream `ShulkerBoxTooltipType`).
+@derive(Copy, Eq)
+pub enum TooltipType {
+    /// Keep vanilla's first-5-items text list.
+    Vanilla
+    /// Replace vanilla's list with compact mod text (default).
+    Mod
+    /// Suppress container summary text lines.
+    None
+}
+
+/// Loot table info shown when `tooltip_type == .Mod` and `minecraft:container_loot` is set.
+@derive(Copy, Eq)
+pub enum LootTableInfoType {
+    /// Hide loot table info (shulker boxes still show `???????`, matching upstream).
+    Hide
+    /// Show localized `Has loot table` line.
+    Simple
+    /// Show localized `Loot Table: ` header and the loot table identifier.
+    Advanced
+}
+
+/// Server-to-client Ender Chest synchronization mode (matches upstream `EnderChestSyncType`).
+@derive(Copy, Eq)
+pub enum EnderChestSyncType {
+    /// Disable server synchronization.
+    None
+    /// Push debounced updates whenever the player's Ender Chest changes (default).
+    Active
+    /// Push updates on handshake, dimension change, and client preview request.
+    Passive
+}
+
+/// Compact, copyable description of one item stack inside a container or Ender Chest.
+@derive(Copy, Eq)
+pub struct PreviewItem {
+    /// Original zero-based slot index inside the source container.
+    pub slot: u16
+    /// Bitmask of `ITEM_PREVIEW_FLAG_*`.
+    pub flags: u16
+    /// Stack quantity (`0` when empty; may exceed `64` after compact merging).
+    pub count: i64
+    /// Canonical `xxh64("ns:path", 0)` item registry identifier hash (`0` when empty).
+    pub item_hash: u64
+    /// Interned `ComponentInternBridge` component-patch ID (`0` when default).
+    pub meta_id: u32
+    /// Current durability damage (`0` when undamaged).
+    pub damage: u32
+    /// Maximum durability (`0` when not damageable).
+    pub max_damage: u32
+}
+
+/// Returns an empty `PreviewItem` for `slot`.
+@budget(max_heap_allocs: 0)
+pub fn preview_item_empty(slot: u16) -> PreviewItem {
+    PreviewItem {
+        slot
+        flags: 0u16
+        count: 0i64
+        item_hash: 0u64
+        meta_id: META_ID_EMPTY
+        damage: 0u32
+        max_damage: 0u32
+    }
+}
+
+/// Constructs a non-empty `PreviewItem` with default durability and flags.
+@budget(max_heap_allocs: 0)
+pub fn preview_item_new(slot: u16, item_hash: u64, count: i64, meta_id: u32) -> PreviewItem {
+    PreviewItem {
+        slot
+        flags: 0u16
+        count
+        item_hash
+        meta_id
+        damage: 0u32
+        max_damage: 0u32
+    }
+}
+
+/// Returns `true` when `item` represents an empty or air slot.
+@budget(max_heap_allocs: 0)
+pub fn preview_item_is_empty(item: PreviewItem) -> bool {
+    item.item_hash == 0u64 || item.count <= 0i64
+}
+
+/// Returns a copy of `item` with component metadata stripped (for `Ignore` merging).
+@budget(max_heap_allocs: 0)
+pub fn preview_item_without_components(item: PreviewItem) -> PreviewItem {
+    if preview_item_is_empty(item) {
+        return preview_item_empty(item.slot)
+    }
+    PreviewItem {
+        slot: item.slot
+        flags: 0u16
+        count: item.count
+        item_hash: item.item_hash
+        meta_id: META_ID_EMPTY
+        damage: 0u32
+        max_damage: item.max_damage
+    }
+}
+
+/// One styled tooltip line with an optional colored prefix (such as gold `Left Shift: `).
+pub struct TooltipLine {
+    /// Optional leading segment (empty when the line uses a single color).
+    pub prefix: str
+    /// Packed `0xRRGGBBAA` color for `prefix`.
+    pub prefix_rgba: u32
+    /// Main body text segment.
+    pub body: str
+    /// Packed `0xRRGGBBAA` color for `body`.
+    pub body_rgba: u32
+}
+
+/// Constructs a single-color `TooltipLine`.
+pub fn tooltip_line_plain(body: str, rgba: u32) -> TooltipLine {
+    TooltipLine {
+        prefix: ""
+        prefix_rgba: rgba
+        body: body.clone()
+        body_rgba: rgba
+    }
+}
+
+/// Constructs a two-segment `TooltipLine` (prefix + body).
+pub fn tooltip_line_prefixed(prefix: str, prefix_rgba: u32, body: str, body_rgba: u32) -> TooltipLine {
+    TooltipLine {
+        prefix: prefix.clone()
+        prefix_rgba
+        body: body.clone()
+        body_rgba
+    }
+}
+
+/// Computes the canonical `xxh64("ns:path", 0)` hash of a Minecraft identifier.
+@budget(max_heap_allocs: 0)
+pub fn id_hash(name: str) -> u64 {
+    std.hash.xxh64(name, 0u64)
+}
+
+/// Folds a 64-bit `xxh64` item hash into Marrow's non-zero 28-bit `ResourceKey` ID.
+/// Matches `HostCoreRuntime.foldResourceId28` and `content.canonical_fold_id28`.
+@budget(max_heap_allocs: 0)
+pub fn fold_id28(hash: u64) -> u32 {
+    let raw: u32 = ((hash ^ (hash >> 28u64)) & 0x0FFF_FFFFu64).to_u32()
+    if raw == 0u32 { 1u32 } else { raw }
+}
+
+/// Packs `(item_hash, meta_id)` into a `u64` `ItemView.key` accepted by `Ui.item`.
+/// Uses the raw `item_hash` when `meta_id` is empty or invalid, and a packed item
+/// `resource.ResourceKey` when `meta_id` is non-zero so rich icons (enchanted,
+/// dyed, potion) are baked by the host.
+@budget(max_heap_allocs: 0)
+pub fn pack_item_key(item_hash: u64, meta_id: u32) -> u64 {
+    if item_hash == 0u64 {
+        return 0u64
+    }
+    if meta_id == META_ID_EMPTY || meta_id == META_ID_INVALID {
+        return item_hash
+    }
+    resource.key_new(resource.ResourceKind.Item, fold_id28(item_hash), meta_id).bits
+}
+
+/// Converts a 24-bit `0x00RRGGBB` color and `alpha` byte into `0xRRGGBBAA`.
+@budget(max_heap_allocs: 0)
+pub fn rgb_to_rgba(rgb: u32, alpha: u8) -> u32 {
+    ((rgb & 0x00FF_FFFFu32) << 8u32) | alpha.to_u32()
+}
+
+/// Multiplies a packed `0xRRGGBBAA` base color by a 24-bit `0x00RRGGBB` tint.
+@budget(max_heap_allocs: 0)
+pub fn tint_rgba(base_rgba: u32, tint_rgb: u32) -> u32 {
+    let br: u32 = (base_rgba >> 24u32) & 0xFFu32
+    let bg: u32 = (base_rgba >> 16u32) & 0xFFu32
+    let bb: u32 = (base_rgba >> 8u32) & 0xFFu32
+    let ba: u32 = base_rgba & 0xFFu32
+    let tr: u32 = (tint_rgb >> 16u32) & 0xFFu32
+    let tg: u32 = (tint_rgb >> 8u32) & 0xFFu32
+    let tb: u32 = tint_rgb & 0xFFu32
+    let r: u32 = (br * tr + 127u32) / 255u32
+    let g: u32 = (bg * tg + 127u32) / 255u32
+    let b: u32 = (bb * tb + 127u32) / 255u32
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | ba
+}
+
+/// Clamps an `i32` into `[lo, hi]`, returning `lo` if `hi < lo`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if hi <= lo {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Clamps a `u32` into `[lo, hi]`, returning `lo` if `hi < lo`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if hi <= lo {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Saturating signed 64-bit addition for stack-count aggregation.
+@budget(max_heap_allocs: 0)
+pub fn sat_add_count(a: i64, b: i64) -> i64 {
+    resource.sat_add_i64(a, b)
+}
+
+/// ASCII case-insensitive equality against a lowercase reference string.
+@budget(max_heap_allocs: 0)
+pub fn eq_ascii_ci(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        let c: u8 = ba[i]
+        let lc: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `raw` is a truthy host config flag (`1`, `true`, `on`, `yes`).
+pub fn is_truthy_flag(raw: str) -> bool {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return false
+    }
+    eq_ascii_ci(t, "1") || eq_ascii_ci(t, "true") || eq_ascii_ci(t, "on") || eq_ascii_ci(t, "yes")
+}
+
+/// Parses a hexadecimal RGB color string (`"#rrggbb"`, `"rrggbb"`, or `"0xrrggbb"`, 1..=6 hex digits).
+/// Rejects empty strings, non-hex characters, and values exceeding `0xFFFFFF`.
+@budget(max_heap_allocs: 0)
+pub fn parse_hex_rgb(raw: str) -> Option<u32> {
+    let b: [u8] = raw
+    let start: u64 = 0u64
+    let end: u64 = b.len()
+    while start < end && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8) {
+        start += 1u64
+    }
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    if start >= end {
+        return .None
+    }
+    if b[start] == 35u8 {
+        start += 1u64
+    } else if end - start >= 2u64 && b[start] == 48u8 && (b[start + 1u64] == 120u8 || b[start + 1u64] == 88u8) {
+        start += 2u64
+    }
+    let digits: u64 = end - start
+    if digits == 0u64 || digits > 6u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < end {
+        let .Some(nib) = prim.hex_nibble(b[i]) else { return .None }
+        acc = (acc << 4u32) | nib.to_u32()
+        i += 1u64
+    }
+    .Some(acc & 0x00FF_FFFFu32)
+}
+
+/// Formats a 24-bit RGB integer as a zero-padded lowercase `"#rrggbb"` string.
+pub fn format_hex_rgb(rgb: u32) -> str {
+    let v: u32 = rgb & 0x00FF_FFFFu32
+    let bytes: [u8; 3] = [
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+    ]
+    let hex: str = prim.encode_hex_bytes(bytes)
+    "#${hex}"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sbt_write_u64(mut out: [u8], pos: u64, val: u64) -> u64 {
+    if val == 0u64 {
+        if pos < out.len() {
+            out[pos] = 48u8
+            return pos + 1u64
+        }
+        return pos
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let cur: u64 = val
+    while cur > 0u64 && n < 20u64 {
+        tmp[n] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        n += 1u64
+    }
+    let p: u64 = pos
+    while n > 0u64 && p < out.len() {
+        n -= 1u64
+        out[p] = tmp[n]
+        p += 1u64
+    }
+    p
+}
+
+/// Writes an abbreviated or exact stack count into `out` with zero heap allocations.
+/// Matches upstream `ShulkerBoxTooltipUtil.abbreviateInteger` for the full `i32` range
+/// (including `i32.MIN -> "-2G"`, `1000 -> "1k"`, `1200 -> "1.2k"`, `10000 -> "10k"`,
+/// `1200000 -> "1.2M"`, `10000000 -> "10M"`, `1500000000 -> "1.5G"`), and extends
+/// cleanly to `T` and `P` for larger `i64` totals. Returns bytes written.
+@budget(max_heap_allocs: 0)
+pub fn format_count_into(count: i64, abbreviate: bool, mut out: [u8]) -> u64 {
+    if out.len() == 0u64 {
+        return 0u64
+    }
+    if abbreviate && count == -2_147_483_648i64 {
+        let lit: [u8; 3] = [45u8, 50u8, 71u8]
+        let n: u64 = if out.len() < 3u64 { out.len() } else { 3u64 }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = lit[i]
+            i += 1u64
+        }
+        return n
+    }
+    let p: u64 = 0u64
+    let mag: u64 = if count < 0i64 {
+        out[0u64] = 45u8
+        p = 1u64
+        if count == resource.I64_MIN {
+            9_223_372_036_854_775_808u64
+        } else {
+            (0i64 - count).to_u64()
+        }
+    } else {
+        count.to_u64()
+    }
+    if !abbreviate || mag < 1_000u64 {
+        return sbt_write_u64(mut out, p, mag)
+    }
+    let integral: u64 = 0u64
+    let decimal: u64 = 0u64
+    let unit: u8 = 107u8
+    if mag < 10_000u64 {
+        integral = mag / 1_000u64
+        decimal = (mag % 1_000u64) / 100u64
+        unit = 107u8
+    } else if mag < 1_000_000u64 {
+        integral = mag / 1_000u64
+        unit = 107u8
+    } else if mag < 10_000_000u64 {
+        integral = mag / 1_000_000u64
+        decimal = (mag % 1_000_000u64) / 100_000u64
+        unit = 77u8
+    } else if mag < 1_000_000_000u64 {
+        integral = mag / 1_000_000u64
+        unit = 77u8
+    } else if mag < 10_000_000_000u64 {
+        integral = mag / 1_000_000_000u64
+        decimal = (mag % 1_000_000_000u64) / 100_000_000u64
+        unit = 71u8
+    } else if mag < 1_000_000_000_000u64 {
+        integral = mag / 1_000_000_000u64
+        unit = 71u8
+    } else if mag < 10_000_000_000_000u64 {
+        integral = mag / 1_000_000_000_000u64
+        decimal = (mag % 1_000_000_000_000u64) / 100_000_000_000u64
+        unit = 84u8
+    } else if mag < 1_000_000_000_000_000u64 {
+        integral = mag / 1_000_000_000_000u64
+        unit = 84u8
+    } else {
+        integral = mag / 1_000_000_000_000_000u64
+        unit = 80u8
+    }
+    p = sbt_write_u64(mut out, p, integral)
+    if decimal > 0u64 && p + 2u64 <= out.len() {
+        out[p] = 46u8
+        out[p + 1u64] = (48u64 + decimal).to_u8()
+        p += 2u64
+    }
+    if p < out.len() {
+        out[p] = unit
+        p += 1u64
+    }
+    p
+}
+
+/// Formats `count` using upstream `ShulkerBoxTooltipUtil.abbreviateInteger` rules.
+/// Returns `""` only if `count == 1` when called through `format_slot_count_label`.
+pub fn abbreviate_i64(count: i64) -> str {
+    let buf: [u8; 24] = [0u8; 24]
+    let n: u64 = format_count_into(count, true, mut buf)
+    std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+}
+
+/// Formats a 32-bit integer using upstream `ShulkerBoxTooltipUtil.abbreviateInteger`.
+pub fn abbreviate_i32(count: i32) -> str {
+    abbreviate_i64(count.to_i64())
+}
+
+/// Formats the overlay count badge for a preview slot (`""` when `count == 1`).
+pub fn format_slot_count_label(count: i64, short_item_counts: bool) -> str {
+    if count == 1i64 {
+        return ""
+    }
+    let buf: [u8; 24] = [0u8; 24]
+    let n: u64 = format_count_into(count, short_item_counts, mut buf)
+    std.text.from_utf8_slice(buf[0u64..n]) ?? ""
+}
+
+/// Converts `Theme` to its config token string.
+pub fn theme_to_str(v: Theme) -> str {
+    match v {
+        .ShulkerBoxTooltip => "SHULKERBOXTOOLTIP",
+        .Vanilla => "VANILLA",
+    }
+}
+
+/// Parses `Theme` from a case-insensitive config token string.
+pub fn theme_from_str(s: str) -> Option<Theme> {
+    if eq_ascii_ci(s, "shulkerboxtooltip") {
+        .Some(.ShulkerBoxTooltip)
+    } else if eq_ascii_ci(s, "vanilla") {
+        .Some(.Vanilla)
+    } else {
+        .None
+    }
+}
+
+/// Converts `BundleTheme` to its config token string.
+pub fn bundle_theme_to_str(v: BundleTheme) -> str {
+    match v {
+        .ShulkerBoxTooltip => "SHULKERBOXTOOLTIP",
+        .Vanilla => "VANILLA",
+        .VanillaPlus => "VANILLA_PLUS",
+    }
+}
+
+/// Parses `BundleTheme` from a case-insensitive config token string.
+pub fn bundle_theme_from_str(s: str) -> Option<BundleTheme> {
+    if eq_ascii_ci(s, "shulkerboxtooltip") {
+        .Some(.ShulkerBoxTooltip)
+    } else if eq_ascii_ci(s, "vanilla") {
+        .Some(.Vanilla)
+    } else if eq_ascii_ci(s, "vanilla_plus") {
+        .Some(.VanillaPlus)
+    } else {
+        .None
+    }
+}
+
+/// Converts `PreviewPosition` to its config token string.
+pub fn preview_position_to_str(v: PreviewPosition) -> str {
+    match v {
+        .Inside => "INSIDE",
+        .Outside => "OUTSIDE",
+        .OutsideTop => "OUTSIDE_TOP",
+        .OutsideBottom => "OUTSIDE_BOTTOM",
+    }
+}
+
+/// Parses `PreviewPosition` from a case-insensitive config token string.
+pub fn preview_position_from_str(s: str) -> Option<PreviewPosition> {
+    if eq_ascii_ci(s, "inside") {
+        .Some(.Inside)
+    } else if eq_ascii_ci(s, "outside") {
+        .Some(.Outside)
+    } else if eq_ascii_ci(s, "outside_top") {
+        .Some(.OutsideTop)
+    } else if eq_ascii_ci(s, "outside_bottom") {
+        .Some(.OutsideBottom)
+    } else {
+        .None
+    }
+}
+
+/// Converts `ItemStackMergingStrategy` to its config token string.
+pub fn merging_strategy_to_str(v: ItemStackMergingStrategy) -> str {
+    match v {
+        .Ignore => "IGNORE",
+        .FirstItem => "FIRST_ITEM",
+        .Separate => "SEPARATE",
+    }
+}
+
+/// Parses `ItemStackMergingStrategy` from a case-insensitive config token string.
+pub fn merging_strategy_from_str(s: str) -> Option<ItemStackMergingStrategy> {
+    if eq_ascii_ci(s, "ignore") {
+        .Some(.Ignore)
+    } else if eq_ascii_ci(s, "first_item") {
+        .Some(.FirstItem)
+    } else if eq_ascii_ci(s, "separate") {
+        .Some(.Separate)
+    } else {
+        .None
+    }
+}
+
+/// Converts `CompactPreviewOrder` to its config token string.
+pub fn compact_order_to_str(v: CompactPreviewOrder) -> str {
+    match v {
+        .StackSize => "STACK_SIZE",
+        .PreviewOrder => "PREVIEW_ORDER",
+    }
+}
+
+/// Parses `CompactPreviewOrder` from a case-insensitive config token string.
+pub fn compact_order_from_str(s: str) -> Option<CompactPreviewOrder> {
+    if eq_ascii_ci(s, "stack_size") {
+        .Some(.StackSize)
+    } else if eq_ascii_ci(s, "preview_order") {
+        .Some(.PreviewOrder)
+    } else {
+        .None
+    }
+}
+
+/// Converts `TooltipType` to its config token string.
+pub fn tooltip_type_to_str(v: TooltipType) -> str {
+    match v {
+        .Vanilla => "VANILLA",
+        .Mod => "MOD",
+        .None => "NONE",
+    }
+}
+
+/// Parses `TooltipType` from a case-insensitive config token string.
+pub fn tooltip_type_from_str(s: str) -> Option<TooltipType> {
+    if eq_ascii_ci(s, "vanilla") {
+        .Some(.Vanilla)
+    } else if eq_ascii_ci(s, "mod") {
+        .Some(.Mod)
+    } else if eq_ascii_ci(s, "none") {
+        .Some(.None)
+    } else {
+        .None
+    }
+}
+
+/// Converts `LootTableInfoType` to its config token string.
+pub fn loot_table_info_to_str(v: LootTableInfoType) -> str {
+    match v {
+        .Hide => "HIDE",
+        .Simple => "SIMPLE",
+        .Advanced => "ADVANCED",
+    }
+}
+
+/// Parses `LootTableInfoType` from a case-insensitive config token string.
+pub fn loot_table_info_from_str(s: str) -> Option<LootTableInfoType> {
+    if eq_ascii_ci(s, "hide") {
+        .Some(.Hide)
+    } else if eq_ascii_ci(s, "simple") {
+        .Some(.Simple)
+    } else if eq_ascii_ci(s, "advanced") {
+        .Some(.Advanced)
+    } else {
+        .None
+    }
+}
+
+/// Converts `EnderChestSyncType` to its config token string.
+pub fn ec_sync_type_to_str(v: EnderChestSyncType) -> str {
+    match v {
+        .None => "NONE",
+        .Active => "ACTIVE",
+        .Passive => "PASSIVE",
+    }
+}
+
+/// Parses `EnderChestSyncType` from a case-insensitive config token string.
+pub fn ec_sync_type_from_str(s: str) -> Option<EnderChestSyncType> {
+    if eq_ascii_ci(s, "none") {
+        .Some(.None)
+    } else if eq_ascii_ci(s, "active") {
+        .Some(.Active)
+    } else if eq_ascii_ci(s, "passive") {
+        .Some(.Passive)
+    } else {
+        .None
+    }
+}
+
+/// Encodes `EnderChestSyncType` as a canonical wire byte (`0..=2`).
+@budget(max_heap_allocs: 0)
+pub fn ec_sync_type_to_u8(v: EnderChestSyncType) -> u8 {
+    match v {
+        .None => 0u8,
+        .Active => 1u8,
+        .Passive => 2u8,
+    }
+}
+
+/// Decodes `EnderChestSyncType` from a wire byte, failing closed on unknown values.
+@budget(max_heap_allocs: 0)
+pub fn ec_sync_type_from_u8(b: u8) -> Option<EnderChestSyncType> {
+    match b {
+        0u8 => .Some(.None),
+        1u8 => .Some(.Active),
+        2u8 => .Some(.Passive),
+        _ => .None,
+    }
+}
+
+/// Checks whether a string is a bounded, safe `ns:path` identifier (no control bytes).
+@budget(max_heap_allocs: 0)
+pub fn is_safe_identifier(s: str, max_bytes: u64) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > max_bytes {
+        return false
+    }
+    let colons: u32 = 0u32
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 58u8 {
+            if i == 0u64 || i + 1u64 == b.len() || colons > 0u32 {
+                return false
+            }
+            colons += 1u32
+        } else {
+            let ok: bool = (c >= 97u8 && c <= 122u8)
+                || (c >= 48u8 && c <= 57u8)
+                || c == 95u8
+                || c == 45u8
+                || c == 46u8
+                || (colons == 1u32 && c == 47u8)
+            if !ok {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    colons == 1u32
+}
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 character boundary.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut: u64 = s.floor_char_boundary(max_bytes)
+    let b: [u8] = s
+    std.text.from_utf8_slice(b[0u64..cut]) ?? ""
+}

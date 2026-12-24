@@ -1,0 +1,656 @@
+namespace shulkerboxtooltip
+
+// Canonical 0-argument SDK v3 hook entrypoints matching `marrow.blood`:
+//   caps:  [.WorldRead, .Input, .Hud, .Assets, .Net, .Save]
+//   hooks: [.Init, .Shutdown, .ClientTick, .ServerTick, .Hud2d, .Input,
+//           .PlayerJoin, .PlayerLeave, .NetC2s, .NetS2c, .WorldLoad,
+//           .ConfigReload, .ClientCommand]
+//
+// All mutable state lives on the heap inside `std.Box<LiveState>`, anchored in
+// the mod's `marrow.Core` slot via `marrow.StateLease` (8-byte anchor, keeping
+// Windows JVM render-thread stack frames tiny).
+//
+// Core-first integration note (snapshot `f2ab81b0`, SDK 0.3.6):
+// Live vanilla-slot hover detection, `ItemStack` container/bundle/loot/BE/custom_data
+// reads, vanilla tooltip line/suppression/reservation/lock hooks, server-side
+// `PlayerEnderChestContainer` reads, and bundle scroll selection are cleanly
+// factored at the `render_preview_for_stack` and `server_send_ec_update` seams
+// and await Marrow core primitives `GAP-SBT-1` through `GAP-SBT-5` (see `PARITY.md`).
+// No fake data, `Admin.exec_cmd`, or polling workarounds are used.
+
+/// Heap-allocated resident state for `shulkerboxtooltip`.
+pub struct LiveState {
+    /// Active config (server-synchronized fields may reflect the connected server).
+    pub active_cfg: Config
+    /// Persisted local config (never overwritten by remote server sync).
+    pub saved_cfg: Config
+    /// Sorted registry of all 68 explicit vanilla preview providers.
+    pub providers: ProviderRegistry
+    /// Current held preview/full/lock key snapshot.
+    pub keys: PreviewKeyState
+    /// Active slot-tooltip lock state (`SlotTooltipLock`).
+    pub slot_lock: SlotLockState
+    /// Previous hovered stack identity for `onInventoryAccessStart` edge detection.
+    pub prev_hover_hash: u64
+    /// Previous hovered stack `meta_id`.
+    pub prev_hover_meta: u32
+    /// Whether `onInventoryAccessStart` has already fired for the current hovered stack.
+    pub was_preview_accessed: bool
+    /// Negotiated remote server protocol version (`.None` until handshake succeeds).
+    pub server_protocol: Option<ProtocolVersion>
+    /// Whether the client has sent a handshake attempt in the current connection.
+    pub handshake_sent: bool
+    /// Whether the client is connected to a remote (non-integrated) server.
+    pub is_remote_session: bool
+    /// Last monotonic ms when a passive `C2SEnderChestUpdateRequest` was sent.
+    pub last_ec_req_ms: u64
+    /// Whether a passive request has been sent in this session.
+    pub has_sent_ec_req: bool
+    /// Client-side Ender Chest synced snapshot and persisted fallback cache.
+    pub ec_cache: EnderChestCache
+    /// Server-side per-player handshake, rate-limit, and debounce tracker.
+    pub server_sync: ServerSyncState
+    /// Session-only native configuration screen state (never persisted).
+    pub config_screen: ConfigScreenState
+    /// Reusable compact-merge scratch buffer (avoids per-frame heap allocations).
+    pub merge_scratch: Vec<MergedStack>
+    /// Remaining client ticks to open `ConfigScreen` once `ChatScreen` closes (`0` when idle).
+    pub pending_open_ticks: u32
+    /// Last observed `Escape` key state for edge-safe handling in `on_input`.
+    pub prev_esc_down: bool
+    /// Whether `on_init` has loaded config from `marrow.Save`.
+    pub initialized: bool
+}
+
+/// 8-byte `std.hot` anchor holding `std.Box<LiveState>`.
+pub struct StateAnchor {
+    /// Heap-boxed live mod state.
+    pub inner: std.Box<LiveState>
+}
+
+/// Constructs a freshly initialized `LiveState`.
+pub fn LiveState.new() -> LiveState {
+    let d: Config = Config.defaults()
+    LiveState {
+        active_cfg: d
+        saved_cfg: d
+        providers: ProviderRegistry.vanilla()
+        keys: PreviewKeyState.idle()
+        slot_lock: SlotLockState.new()
+        prev_hover_hash: 0u64
+        prev_hover_meta: 0u32
+        was_preview_accessed: false
+        server_protocol: .None
+        handshake_sent: false
+        is_remote_session: false
+        last_ec_req_ms: 0u64
+        has_sent_ec_req: false
+        ec_cache: EnderChestCache.new()
+        server_sync: ServerSyncState.new()
+        config_screen: ConfigScreenState.new()
+        merge_scratch: Vec.filled<MergedStack>(MAX_PREVIEW_SLOTS.to_u64(), merged_stack_empty())
+        pending_open_ticks: 0u32
+        prev_esc_down: false
+        initialized: false
+    }
+}
+
+priv fn hk_make_anchor() -> StateAnchor {
+    StateAnchor { inner: std.Box.new<LiveState>(LiveState.new()) }
+}
+
+priv fn hk_now_ms() -> u64 needs { marrow.Core } {
+    marrow.Core.monotonic_ns() / 1_000_000u64
+}
+
+priv fn hk_clear_transient_ui(mut st: LiveState) {
+    config_screen_reset(mut st.config_screen)
+    slot_lock_reset(mut st.slot_lock)
+    st.prev_hover_hash = 0u64
+    st.prev_hover_meta = 0u32
+    st.was_preview_accessed = false
+    st.keys = PreviewKeyState.idle()
+    st.pending_open_ticks = 0u32
+    st.prev_esc_down = false
+}
+
+priv fn hk_try_flush_pending_open(mut st: LiveState, decrement: bool) needs { marrow.Ui } {
+    if st.pending_open_ticks == 0u32 {
+        return
+    }
+    if !marrow.Ui.gui_screen_open() && marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+        let saved: Config = st.saved_cfg
+        config_screen_open(mut st.config_screen, saved)
+        st.pending_open_ticks = 0u32
+        return
+    }
+    if decrement {
+        st.pending_open_ticks -= 1u32
+    }
+}
+
+priv fn hk_refresh_keys(mut st: LiveState) needs { marrow.Input } {
+    st.keys.preview_down = is_key_pressed(st.active_cfg.controls.preview_key)
+    st.keys.full_down = is_key_pressed(st.active_cfg.controls.full_preview_key)
+    st.keys.lock_down = is_key_pressed(st.active_cfg.controls.lock_tooltip_key)
+}
+
+priv fn hk_apply_config_action(mut st: LiveState, action: ConfigScreenAction) needs { marrow.Ui, marrow.Save } {
+    match action {
+        .None => {},
+        .Close => {
+            config_screen_reset(mut st.config_screen)
+            let _: bool = marrow.Ui.close_local_screen()
+        },
+        .SaveAndClose => {
+            let to_save: Config = st.config_screen.editing
+            if config_save(to_save) {
+                st.saved_cfg = to_save
+                let has_sync: bool = st.is_remote_session && st.server_protocol.is_some()
+                st.active_cfg = apply_saved_preserving_server_sync(to_save, st.active_cfg.server, has_sync)
+            }
+            config_screen_reset(mut st.config_screen)
+            let _: bool = marrow.Ui.close_local_screen()
+        },
+        .SaveAndShowRestart => {
+            let to_save: Config = st.config_screen.editing
+            if config_save(to_save) {
+                st.saved_cfg = to_save
+                let has_sync: bool = st.is_remote_session && st.server_protocol.is_some()
+                st.active_cfg = apply_saved_preserving_server_sync(to_save, st.active_cfg.server, has_sync)
+            }
+        },
+    }
+}
+
+/// Returns `true` when `raw_cmd` invokes the client-side configuration screen command
+/// (`/shulkerboxtooltip`, `/shulkerboxtooltip config`, `/sbt`, or `/sbt config`).
+pub fn is_open_config_command(raw_cmd: str) -> bool {
+    let t: str = raw_cmd.trim()
+    let b: [u8] = t
+    let body: str = if b.len() > 0u64 && b[0u64] == 47u8 {
+        std.text.from_utf8_slice(b[1u64..b.len()]) ?? ""
+    } else {
+        t
+    }
+    let clean: str = body.trim()
+    eq_ascii_ci(clean, "shulkerboxtooltip")
+        || eq_ascii_ci(clean, "shulkerboxtooltip config")
+        || eq_ascii_ci(clean, "sbt")
+        || eq_ascii_ci(clean, "sbt config")
+}
+
+/// Attempts to send `C2SHandshakeStart` once per connection when `server_integration` is enabled.
+pub fn client_attempt_handshake(mut st: LiveState) -> bool needs { marrow.Net } {
+    if !st.active_cfg.preview.server_integration || st.server_protocol.is_some() || st.handshake_sent {
+        return false
+    }
+    let pkt: [u8; 12] = encode_c2s_handshake(ProtocolVersion.current())
+    if marrow.Net.send_server(marrow.channel_hash(CH_C2S_HANDSHAKE), pkt) {
+        st.handshake_sent = true
+        return true
+    }
+    false
+}
+
+/// Triggers `onInventoryAccessStart` edge logic when hovering a new stack, sending a
+/// rate-limited `C2SEnderChestUpdateRequest` in `PASSIVE` Ender Chest sync mode.
+pub fn client_on_hover_stack(mut st: LiveState, item_hash: u64, meta_id: u32, kind: ProviderKind, now_ms: u64) -> bool needs { marrow.Net } {
+    if st.prev_hover_hash != item_hash || st.prev_hover_meta != meta_id {
+        st.prev_hover_hash = item_hash
+        st.prev_hover_meta = meta_id
+        st.was_preview_accessed = false
+    }
+    if st.was_preview_accessed {
+        return false
+    }
+    st.was_preview_accessed = true
+    if kind == .EnderChest
+        && is_server_integration_active(st.active_cfg)
+        && st.active_cfg.server.ender_chest_sync_type == .Passive
+    {
+        if st.has_sent_ec_req && now_ms >= st.last_ec_req_ms && now_ms - st.last_ec_req_ms < EC_REQ_MIN_INTERVAL_MS {
+            return false
+        }
+        let pkt: [u8; 4] = encode_c2s_ec_request()
+        if marrow.Net.send_server(marrow.channel_hash(CH_C2S_EC_UPDATE_REQ), pkt) {
+            st.last_ec_req_ms = now_ms
+            st.has_sent_ec_req = true
+            return true
+        }
+    }
+    false
+}
+
+/// Complete client preview-rendering pipeline for one resolved hovered stack.
+/// Reuses `st.merge_scratch` so compact merging performs zero heap allocations.
+pub fn render_preview_for_stack(
+    mut st: LiveState,
+    meta: PreviewStackMeta,
+    full_items: [PreviewItem],
+    image_x: i32,
+    image_y: i32,
+    tooltip_top_x: i32,
+    tooltip_top_y: i32,
+    tooltip_w: i32,
+    tooltip_h: i32,
+    mouse_x: i32,
+    mouse_y: i32,
+    screen_w: i32,
+    screen_h: i32,
+    depth: u32,
+) -> PreviewDrawResult needs { marrow.Ui } {
+    if depth >= MAX_NESTED_DEPTH || !st.active_cfg.preview.enable {
+        return preview_draw_result_empty()
+    }
+    let non_empty: u32 = count_non_empty_items(full_items)
+    let .Some(rp) = resolve_provider(st.providers, st.active_cfg, meta, non_empty) else {
+        return preview_draw_result_empty()
+    }
+    if !rp.should_display {
+        return preview_draw_result_empty()
+    }
+    let ptype: PreviewType = compute_preview_type(st.active_cfg, st.keys, rp.full_preview_available)
+    if ptype == .NoPreview {
+        return preview_draw_result_empty()
+    }
+    let merged_n: u64 = merge_inventory_into(
+        full_items,
+        rp.inv_max_size,
+        st.active_cfg.preview.compact_preview_nbt_behavior,
+        st.active_cfg.preview.compact_preview_order,
+        mut st.merge_scratch.view_of_mut(),
+    )
+    if merged_n == 0u64 {
+        return preview_draw_result_empty()
+    }
+    let last_slot: i32 = find_last_non_empty_slot(full_items, rp.inv_max_size)
+    let metrics: PreviewMetrics = compute_preview_metrics(
+        rp.theme,
+        ptype,
+        merged_n.to_u32(),
+        rp.inv_max_size,
+        last_slot,
+        rp.full_row_size,
+        rp.compact_row_size,
+    )
+    let placement: PreviewPlacement = compute_preview_placement(
+        metrics,
+        st.active_cfg.preview.position,
+        image_x,
+        image_y,
+        tooltip_top_x,
+        tooltip_top_y,
+        tooltip_w,
+        tooltip_h,
+        mouse_x,
+        screen_w,
+        screen_h,
+    )
+    let compact_slice: [MergedStack] = st.merge_scratch.view_of()[0u64..merged_n]
+    draw_preview_window(
+        metrics,
+        placement,
+        rp.window_rgb,
+        rp.active_slot_count,
+        rp.selected_slot,
+        st.active_cfg.preview.short_item_counts,
+        full_items,
+        compact_slice,
+        mouse_x,
+        mouse_y,
+        depth,
+    )
+}
+
+/// One-time mod initialization: installs boxed `LiveState` and loads persisted config.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let loaded: Config = config_load()
+    sl[0u64].saved_cfg = loaded
+    sl[0u64].active_cfg = loaded
+    sl[0u64].initialized = true
+    hk_clear_transient_ui(mut sl[0u64])
+    marrow.state_release<StateAnchor>(move lease)
+    marrow.Core.log(marrow.LogLevel.Info, "shulkerboxtooltip initialized (68 providers, 37 colors)")
+}
+
+/// One-time mod shutdown: clears transient UI state and drops the boxed `LiveState`.
+pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
+    if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if sl[0u64].ec_cache.has_cached {
+            let _: bool = ec_cache_save(sl[0u64].ec_cache.cached)
+        }
+        hk_clear_transient_ui(mut sl[0u64])
+        marrow.state_release<StateAnchor>(move lease)
+    }
+    marrow.state_drop<StateAnchor>()
+}
+
+/// Reloads persisted config from `marrow.Save` while keeping active remote server-sync fields.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let loaded: Config = config_load()
+    let has_sync: bool = sl[0u64].is_remote_session && sl[0u64].server_protocol.is_some()
+    let prev_srv: ServerConfig = sl[0u64].active_cfg.server
+    sl[0u64].saved_cfg = loaded
+    sl[0u64].active_cfg = apply_saved_preserving_server_sync(loaded, prev_srv, has_sync)
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// World-load hook: resets transient UI/lock/session state and loads the per-world Ender Chest cache.
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    hk_clear_transient_ui(mut sl[0u64])
+    sl[0u64].server_protocol = .None
+    sl[0u64].handshake_sent = false
+    sl[0u64].has_sent_ec_req = false
+    sl[0u64].server_sync.clients.clear()
+    sl[0u64].ec_cache = EnderChestCache.new()
+    if ec_cache_load() is .Some(snap) {
+        ec_cache_put_local(mut sl[0u64].ec_cache, snap)
+    }
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// Client tick: refreshes preview keys, detects remote session for handshake, and syncs screen close.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    hk_refresh_keys(mut sl[0u64])
+
+    // Detect remote server address so server-synced fields start fail-closed until handshake.
+    if !sl[0u64].handshake_sent && sl[0u64].server_protocol.is_none() {
+        let addr_buf: [u8; 64] = [0u8; 64]
+        let addr_len: u32 = marrow.Ui.server_address(mut addr_buf)
+        let remote: bool = addr_len > 0u32
+        if remote && !sl[0u64].is_remote_session {
+            sl[0u64].is_remote_session = true
+            reinit_client_synced_values(mut sl[0u64].active_cfg)
+            if ec_cache_load() is .Some(snap) {
+                ec_cache_put_local(mut sl[0u64].ec_cache, snap)
+            }
+        } else if !remote && sl[0u64].is_remote_session {
+            sl[0u64].is_remote_session = false
+            sl[0u64].active_cfg = sl[0u64].saved_cfg
+        }
+        let _: bool = client_attempt_handshake(mut sl[0u64])
+    }
+
+    // Flush a deferred `/sbt` open request once `ChatScreen` finishes closing.
+    hk_try_flush_pending_open(mut sl[0u64], true)
+
+    // If the host closed our MarrowScreen externally (after the open grace window), clear state.
+    if sl[0u64].config_screen.open {
+        if sl[0u64].config_screen.open_grace_ticks > 0u32 {
+            sl[0u64].config_screen.open_grace_ticks -= 1u32
+        } else if !marrow.Ui.gui_screen_open() {
+            config_screen_reset(mut sl[0u64].config_screen)
+        }
+    }
+
+    // Clear slot tooltip lock whenever no container screen is open.
+    if sl[0u64].slot_lock.locked {
+        let container_open: bool = is_truthy_flag(marrow.Core.cfg_get_str("ui.mc_container_screen", "false"))
+        if !container_open || !sl[0u64].keys.lock_down {
+            slot_lock_reset(mut sl[0u64].slot_lock)
+        }
+    }
+
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// Client input hook: updates preview keys and handles keybind capture + two-step Escape in `ConfigScreen`.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    hk_refresh_keys(mut sl[0u64])
+
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let esc_edge: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) || (esc_down && !sl[0u64].prev_esc_down)
+    sl[0u64].prev_esc_down = esc_down
+
+    if sl[0u64].config_screen.open {
+        if sl[0u64].config_screen.capturing != .None {
+            if poll_first_just_pressed_key() is .Some(code) {
+                if config_screen_apply_captured_key(mut sl[0u64].config_screen, code) {
+                    marrow.Core.cancel_event()
+                }
+            } else if esc_edge {
+                if config_screen_apply_captured_key(mut sl[0u64].config_screen, marrow.KEY_ESCAPE) {
+                    marrow.Core.cancel_event()
+                }
+            }
+        } else if esc_edge {
+            let act: ConfigScreenAction = config_screen_handle_escape(mut sl[0u64].config_screen)
+            hk_apply_config_action(mut sl[0u64], act)
+            marrow.Core.cancel_event()
+        }
+    }
+
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// Client-side command hook: intercepts `/shulkerboxtooltip` (or `/sbt`) to open `ConfigScreen`.
+pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
+    let cmd: str = marrow.Core.command_text()
+    if !is_open_config_command(cmd) {
+        return
+    }
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    // `HOOK_CLIENT_COMMAND` fires while `ChatScreen` is still open, and `Ui.open_local_screen`
+    // returns `false` while any vanilla screen is active. Defer until `ChatScreen` closes so
+    // `MarrowScreen` genuinely owns input and clicks never leak to the 3D world.
+    if !marrow.Ui.gui_screen_open() && marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+        let saved: Config = sl[0u64].saved_cfg
+        config_screen_open(mut sl[0u64].config_screen, saved)
+        sl[0u64].pending_open_ticks = 0u32
+    } else {
+        sl[0u64].pending_open_ticks = 20u32
+    }
+    marrow.state_release<StateAnchor>(move lease)
+    marrow.Core.cancel_event()
+}
+
+/// 2D HUD/UI pass: renders the native `ConfigScreen` when open.
+/// Live vanilla-tooltip preview rendering is gated on `GAP-SBT-1`, `GAP-SBT-2`, and `GAP-SBT-3`.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    hk_try_flush_pending_open(mut sl[0u64], false)
+
+    if sl[0u64].config_screen.open {
+        let act: ConfigScreenAction = config_screen_render(mut sl[0u64].config_screen)
+        hk_apply_config_action(mut sl[0u64], act)
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+
+    // Never draw tooltip overlays while F1 HUD is hidden, on PauseScreen, or outside a container screen.
+    let hud_hidden: bool = is_truthy_flag(marrow.Core.cfg_get_str("hud.hidden", "false"))
+    let paused: bool = is_truthy_flag(marrow.Core.cfg_get_str("ui.mc_pause_screen", "false"))
+    let container_open: bool = is_truthy_flag(marrow.Core.cfg_get_str("ui.mc_container_screen", "false"))
+    if hud_hidden || paused || !container_open {
+        if sl[0u64].slot_lock.locked {
+            slot_lock_reset(mut sl[0u64].slot_lock)
+        }
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+
+    hk_refresh_keys(mut sl[0u64])
+    // Awaiting GAP-SBT-1 (item_container_*), GAP-SBT-2 (menu_hovered_slot), and
+    // GAP-SBT-3 (HOOK_ITEM_TOOLTIP / tooltip_placed_rect / item_tooltip_lines) to invoke
+    // `render_preview_for_stack` against the live hovered vanilla slot.
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// Server player-join hook: ensures no stale record exists for a recycled entity ID.
+pub fn on_player_join() needs { marrow.Core } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 {
+        return
+    }
+    if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        server_remove_client(mut sl[0u64].server_sync, ev.player_id)
+        marrow.state_release<StateAnchor>(move lease)
+    }
+}
+
+/// Server player-leave hook: detaches the player from `ServerSyncState`.
+pub fn on_player_leave() needs { marrow.Core } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 {
+        return
+    }
+    if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        server_remove_client(mut sl[0u64].server_sync, ev.player_id)
+        marrow.state_release<StateAnchor>(move lease)
+    }
+}
+
+/// Server tick: runs debounced `ACTIVE` / dimension-change sync checks for tracked clients.
+/// Reading `PlayerEnderChestContainer` slots awaits `GAP-SBT-4`; no empty snapshot is ever fabricated.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
+    if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        let srv_cfg: ServerConfig = sl[0u64].saved_cfg.server
+        if srv_cfg.client_integration && srv_cfg.ender_chest_sync_type != .None {
+            let now_ms: u64 = hk_now_ms()
+            let i: u64 = 0u64
+            while i < sl[0u64].server_sync.clients.len() {
+                let pid: u32 = sl[0u64].server_sync.clients[i].player_id
+                let dim: i32 = marrow.WorldRead.player_dim(pid)
+                // Awaiting GAP-SBT-4 (`WorldRead.player_ender_chest_revision` / `player_ender_chest_slots`).
+                let _due: bool = server_poll_client_sync(mut sl[0u64].server_sync, srv_cfg, i, 0u64, dim, now_ms)
+                i += 1u64
+            }
+        }
+        marrow.state_release<StateAnchor>(move lease)
+    }
+}
+
+/// Server inbound network hook: validates and handles `C2SHandshakeStart` and `C2SEnderChestUpdateRequest`.
+/// Never reads or transmits any player's data other than the authoritative `sender_id`.
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let now_ms: u64 = hk_now_ms()
+    let srv_cfg: ServerConfig = sl[0u64].saved_cfg.server
+
+    let ch_hs: u64 = marrow.channel_hash(CH_C2S_HANDSHAKE)
+    let ch_resp: u64 = marrow.channel_hash(CH_S2C_HANDSHAKE)
+    let hs_buf: [u8; 32] = [0u8; 32]
+    let count: u32 = 0u32
+    while count < MAX_PACKETS_PER_DRAIN {
+        let .Some((sender_id, plen)) = marrow.Net.recv(ch_hs, mut hs_buf) else { break }
+        count += 1u32
+        if plen.to_u64() != C2S_HANDSHAKE_BYTES {
+            server_remove_client(mut sl[0u64].server_sync, sender_id)
+            continue
+        }
+        let dim: i32 = if sender_id != 0u32 { marrow.WorldRead.player_dim(sender_id) } else { 0i32 }
+        let dec: HandshakeDecision = server_handle_handshake(
+            mut sl[0u64].server_sync,
+            srv_cfg,
+            sender_id,
+            hs_buf[0u64..C2S_HANDSHAKE_BYTES],
+            now_ms,
+            dim,
+            0u64,
+        )
+        match dec {
+            .Accept { send_initial_ec: _send_ec } => {
+                let resp: [u8; 16] = encode_s2c_handshake(ProtocolVersion.current(), srv_cfg)
+                let _: bool = marrow.Net.send_player(sender_id, ch_resp, resp)
+                // Initial `S2CEnderChestUpdate` awaits GAP-SBT-4 (`WorldRead.player_ender_chest_slots`).
+            },
+            .Incompatible { got_major } => {
+                marrow.Core.log(
+                    marrow.LogLevel.Warn,
+                    "shulkerboxtooltip: rejected incompatible client ${sender_id} protocol major ${got_major}",
+                )
+            },
+            .Ignore => {},
+        }
+    }
+
+    let ch_req: u64 = marrow.channel_hash(CH_C2S_EC_UPDATE_REQ)
+    let req_buf: [u8; 16] = [0u8; 16]
+    count = 0u32
+    while count < MAX_PACKETS_PER_DRAIN {
+        let .Some((sender_id, plen)) = marrow.Net.recv(ch_req, mut req_buf) else { break }
+        count += 1u32
+        if plen.to_u64() != C2S_EC_REQ_BYTES {
+            continue
+        }
+        let _allowed: bool = server_handle_ec_request(
+            mut sl[0u64].server_sync,
+            srv_cfg,
+            sender_id,
+            req_buf[0u64..C2S_EC_REQ_BYTES],
+            now_ms,
+        )
+        // Dispatching `server_send_ec_update(sender_id, snap)` awaits GAP-SBT-4.
+    }
+
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// Client inbound network hook: validates and applies `S2CHandshakeResponse` and `S2CEnderChestUpdate`.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    let ch_hs: u64 = marrow.channel_hash(CH_S2C_HANDSHAKE)
+    let hs_buf: [u8; 32] = [0u8; 32]
+    let count: u32 = 0u32
+    while count < MAX_PACKETS_PER_DRAIN {
+        let .Some((_sender, plen)) = marrow.Net.recv(ch_hs, mut hs_buf) else { break }
+        count += 1u32
+        if !sl[0u64].active_cfg.preview.server_integration || plen.to_u64() != S2C_HANDSHAKE_BYTES {
+            continue
+        }
+        if decode_s2c_handshake(hs_buf[0u64..S2C_HANDSHAKE_BYTES]) is .Some(resp) {
+            if protocol_is_compatible(resp.version) {
+                sl[0u64].server_protocol = .Some(resp.version)
+                sl[0u64].active_cfg.server = resp.server_cfg
+            } else {
+                sl[0u64].server_protocol = .None
+                reinit_client_synced_values(mut sl[0u64].active_cfg)
+                marrow.Core.log(
+                    marrow.LogLevel.Warn,
+                    "shulkerboxtooltip: incompatible server protocol major ${resp.version.major}",
+                )
+            }
+        }
+    }
+
+    let ch_ec: u64 = marrow.channel_hash(CH_S2C_EC_UPDATE)
+    let ec_buf: [u8; 764] = [0u8; 764]
+    count = 0u32
+    while count < MAX_PACKETS_PER_DRAIN {
+        let .Some((_sender, plen)) = marrow.Net.recv(ch_ec, mut ec_buf) else { break }
+        count += 1u32
+        if !is_server_integration_active(sl[0u64].active_cfg) {
+            continue
+        }
+        if plen.to_u64() < S2C_EC_HEADER_BYTES || plen.to_u64() > S2C_EC_MAX_BYTES {
+            continue
+        }
+        if decode_s2c_ec_update(ec_buf[0u64..plen.to_u64()]) is .Some(snap) {
+            ec_cache_apply_synced(mut sl[0u64].ec_cache, snap)
+            let _: bool = ec_cache_save(snap)
+        }
+    }
+
+    marrow.state_release<StateAnchor>(move lease)
+}
