@@ -24,5 +24,5 @@ No nested non-permissive license files, sounds, or fonts exist in the upstream r
 ## Excluded Upstream Assets
 
 - `common/src/main/resources/assets/shulkerboxtooltip/textures/gui/sprites/shulker_box_tooltip.png` (and `.mcmeta`): excluded to avoid bundling art derived from vanilla container GUI sheets. Replaced with Marrow's native `kit_vanilla` / `theme` 9-slice pixel-art bevels (`SPR_PANEL_LIGHT` and `SPR_SLOT_LIGHT`) tinted dynamically in Blood.
-- `fabric/src/main/resources/assets/shulkerboxtooltip/icon.png`, `neoforge/src/main/resources/icon.png`, and `neoforge/src/main/resources/banner.png`: excluded (contain rendered vanilla shulker box imagery).
+- `fabric/src/main/resources/assets/shulkerboxtooltip/icon.png`, `neoforge/src/main/resources/icon.png`, and `neoforge/src/main/resources/banner.png`: excluded (contain rendered vanilla shulker box imagery). `assets/shulkerboxtooltip/icon.png` in this repository is original clean-room 64x64 pixel art created for the Marrow port (MIT).
 - All upstream Java source, Gradle wrapper/scripts, and Fabric/NeoForge loader glue: excluded; all `.blood` code is written clean-room for standalone Marrow.
