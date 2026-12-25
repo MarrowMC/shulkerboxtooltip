@@ -1513,7 +1513,8 @@ test "screen_lifecycle_open_config_and_return" {
             (st.gui_screen_id, st.screen_meta.screen_flags, st.screen_meta.screen_stack.len())
         })
         assert sid_title == CONFIG_SCREEN_ID.to_u32()
-        assert flags_title == (marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG)
+        // Marrow v0.3.10 adds SCREEN_FLAG_NO_OVERLAYS by itself, so compare only the flags this mod sets.
+        assert (flags_title & (marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG)) == (marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG)
         assert depth_title == 1u64
 
         marrow.sim_advance_frame(s)
@@ -1544,7 +1545,7 @@ test "screen_lifecycle_open_config_and_return" {
         on_screen_lifecycle()
         marrow.sim_set_screen_event(s, .None)
         let flags_world: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| st.screen_meta.screen_flags)
-        assert flags_world == (marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG)
+        assert (flags_world & (marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG)) == (marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG)
 
         marrow.sim_advance_frame(s)
         on_hud_2d()
