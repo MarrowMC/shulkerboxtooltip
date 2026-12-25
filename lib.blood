@@ -307,6 +307,42 @@ pub fn tooltip_line_prefixed(prefix: str, prefix_rgba: u32, body: str, body_rgba
     }
 }
 
+/// Converts a Marrow SDK `ContainerSlot` into a bounded `PreviewItem`.
+@budget(max_heap_allocs: 0)
+pub fn preview_item_from_container_slot(cs: marrow.ContainerSlot) -> PreviewItem {
+    if cs.item_hash == 0u64 || cs.count == 0u32 {
+        return preview_item_empty(cs.slot)
+    }
+    let meta: u32 = if cs.meta_id == META_ID_INVALID { META_ID_EMPTY } else { cs.meta_id }
+    let dmg: u32 = if cs.max_damage == 0u32 {
+        0u32
+    } else if cs.damage > cs.max_damage {
+        cs.max_damage
+    } else {
+        cs.damage
+    }
+    PreviewItem {
+        slot: cs.slot
+        flags: cs.flags & ITEM_PREVIEW_FLAG_MASK
+        count: cs.count.to_i64()
+        item_hash: cs.item_hash
+        meta_id: meta
+        damage: dmg
+        max_damage: cs.max_damage
+    }
+}
+
+/// Formats a `TooltipLine` for `marrow.Ui.tooltip_add_line`, encoding the colored
+/// prefix and body with `§#RRGGBB` spans when a prefix is present.
+pub fn tooltip_line_to_host_text(line: TooltipLine) -> (str, u32) {
+    if line.prefix.is_empty() {
+        return (line.body.clone(), line.body_rgba)
+    }
+    let p_hex: str = format_hex_rgb(line.prefix_rgba >> 8u32)
+    let b_hex: str = format_hex_rgb(line.body_rgba >> 8u32)
+    ("§${p_hex}${line.prefix}§${b_hex}${line.body}", line.body_rgba)
+}
+
 /// Computes the canonical `xxh64("ns:path", 0)` hash of a Minecraft identifier.
 @budget(max_heap_allocs: 0)
 pub fn id_hash(name: str) -> u64 {

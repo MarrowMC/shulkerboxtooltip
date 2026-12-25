@@ -745,3 +745,393 @@ pub fn ec_cache_load() -> Option<EnderChestSnapshot> needs { marrow.Save } {
     }
     decode_ec_cache_blob(buf[0u64..rc.to_u64()])
 }
+// ---------------------------------------------------------------------------
+// Extended `S2CEnderChestUpdate` (with `MCP1` component blobs) & `SBEC` v2 cache
+// ---------------------------------------------------------------------------
+
+/// `S2CEnderChestUpdate` header flag bit 0: trailing canonical `MCP1` component blobs attached.
+pub const S2C_EC_FLAG_HAS_MCP1: u16 = 1u16
+
+/// Minimum valid canonical `MCP1` patch length (12-byte empty patch header).
+pub const MCP1_MIN_BYTES: u64 = 12u64
+
+/// Maximum per-slot `MCP1` blob attached to an `S2CEnderChestUpdate` or `SBEC` v2 cache.
+pub const EC_MAX_SLOT_MCP1_BYTES: u64 = 32_768u64
+
+/// Maximum total `S2CEnderChestUpdate` payload size when `MCP1` blobs are attached (64 KiB,
+/// safely under `wire.PACKET_MAX_PAYLOAD_BYTES = 130800`).
+pub const S2C_EC_MCP1_MAX_BYTES: u64 = 65_536u64
+
+/// `EnderChestCache` v2 format version (stores canonical `MCP1` blobs across restarts).
+pub const CACHE_VERSION_V2: u16 = 2u16
+
+/// Maximum total `SBEC` v2 save blob size (64 KiB).
+pub const CACHE_V2_MAX_BYTES: u64 = 65_536u64
+
+/// One exported canonical `MCP1` component patch bound to an Ender Chest slot (`0..27`).
+pub struct EcMetaBlob {
+    /// Zero-based Ender Chest slot index (`0..27`).
+    pub slot: u16
+    /// Canonical `MCP1` bytes (with `container_loot.seed` stripped).
+    pub bytes: Vec<u8>
+}
+
+/// Decoded `S2CEnderChestUpdate` or `SBEC` cache snapshot with optional `MCP1` blobs.
+pub struct DecodedEcUpdate {
+    /// 27-slot Ender Chest inventory snapshot.
+    pub snap: EnderChestSnapshot
+    /// Attached canonical `MCP1` patches for non-empty slots.
+    pub blobs: Vec<EcMetaBlob>
+}
+
+/// Returns a deep copy of `blobs`.
+pub fn ec_meta_blobs_clone(blobs: [EcMetaBlob]) -> Vec<EcMetaBlob> {
+    let out: Vec<EcMetaBlob> = Vec.with_capacity<EcMetaBlob>(blobs.len())
+    let i: u64 = 0u64
+    while i < blobs.len() {
+        let src: [u8] = blobs[i].bytes.view_of()
+        let cp: Vec<u8> = Vec.with_capacity<u8>(src.len())
+        let j: u64 = 0u64
+        while j < src.len() {
+            cp.push(src[j])
+            j += 1u64
+        }
+        out.push(EcMetaBlob { slot: blobs[i].slot, bytes: move cp })
+        i += 1u64
+    }
+    out
+}
+
+priv fn net_push_blob_section(mut out: std.bytes.Bytes, snap: EnderChestSnapshot, blobs: [EcMetaBlob], max_total: u64) -> u16 {
+    let kept: u16 = 0u16
+    let seen: u32 = 0u32
+    let hdr_pos: u64 = out.len()
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    let i: u64 = 0u64
+    while i < blobs.len() {
+        let s: u16 = blobs[i].slot
+        let blen: u64 = blobs[i].bytes.len()
+        if s.to_u32() < ENDER_CHEST_SLOTS
+            && !preview_item_is_empty(snap.slots[s.to_u64()])
+            && blen >= MCP1_MIN_BYTES
+            && blen <= EC_MAX_SLOT_MCP1_BYTES
+            && (seen & (1u32 << s.to_u32())) == 0u32
+            && out.len() + 8u64 + blen <= max_total
+        {
+            seen = seen | (1u32 << s.to_u32())
+            out.push_u16_le(s)
+            out.push_u16_le(0u16)
+            out.push_u32_le(blen.to_u32())
+            out.push_bytes(blobs[i].bytes.view_of())
+            kept += 1u16
+        }
+        i += 1u64
+    }
+    let sl: [u8] = out.slice_mut(hdr_pos, hdr_pos + 2u64)
+    let _: bool = prim.write_u16_le(mut sl, 0u64, kept)
+    kept
+}
+
+priv fn net_decode_blob_section(raw: [u8], start_off: u64, snap: EnderChestSnapshot, max_blobs: u16) -> Option<Vec<EcMetaBlob>> {
+    if raw.len() < start_off + 4u64 {
+        return .None
+    }
+    let bcount: u16 = prim.read_u16_le(raw, start_off) ?? 0u16
+    let bpad: u16 = prim.read_u16_le(raw, start_off + 2u64) ?? 1u16
+    if bpad != 0u16 || bcount > max_blobs || bcount.to_u32() > ENDER_CHEST_SLOTS {
+        return .None
+    }
+    let out: Vec<EcMetaBlob> = Vec.with_capacity<EcMetaBlob>(bcount.to_u64())
+    let off: u64 = start_off + 4u64
+    let seen: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bcount.to_u64() {
+        if raw.len() - off < 8u64 {
+            return .None
+        }
+        let slot: u16 = prim.read_u16_le(raw, off) ?? 0xFFFFu16
+        let pad: u16 = prim.read_u16_le(raw, off + 2u64) ?? 1u16
+        let blen: u64 = (prim.read_u32_le(raw, off + 4u64) ?? 0u32).to_u64()
+        off += 8u64
+        if pad != 0u16 || slot.to_u32() >= ENDER_CHEST_SLOTS {
+            return .None
+        }
+        let bit: u32 = 1u32 << slot.to_u32()
+        if (seen & bit) != 0u32 || preview_item_is_empty(snap.slots[slot.to_u64()]) {
+            return .None
+        }
+        if blen < MCP1_MIN_BYTES || blen > EC_MAX_SLOT_MCP1_BYTES || blen > raw.len() - off {
+            return .None
+        }
+        seen = seen | bit
+        let cp: Vec<u8> = Vec.with_capacity<u8>(blen)
+        let j: u64 = 0u64
+        while j < blen {
+            cp.push(raw[off + j])
+            j += 1u64
+        }
+        out.push(EcMetaBlob { slot, bytes: move cp })
+        off += blen
+        i += 1u64
+    }
+    if off != raw.len() {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Encodes an `S2CEnderChestUpdate` packet with optional trailing canonical `MCP1` blobs
+/// (so dedicated-server clients can intern full enchantments, custom names, and nested
+/// shulker boxes without sharing a JVM `ComponentInternBridge`).
+pub fn encode_s2c_ec_update_with_meta(snap: EnderChestSnapshot, blobs: [EcMetaBlob]) -> Vec<u8> {
+    let base: [u8; 764] = [0u8; 764]
+    let base_n: u64 = encode_s2c_ec_update_into(snap, mut base)
+    if blobs.len() == 0u64 || base_n == 0u64 {
+        let v: Vec<u8> = Vec.with_capacity<u8>(base_n)
+        let i: u64 = 0u64
+        while i < base_n {
+            v.push(base[i])
+            i += 1u64
+        }
+        return v
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_n + 64u64)
+    out.push_bytes(base[0u64..base_n])
+    let kept: u16 = net_push_blob_section(mut out, snap, blobs, S2C_EC_MCP1_MAX_BYTES)
+    if kept == 0u16 {
+        let v: Vec<u8> = Vec.with_capacity<u8>(base_n)
+        let i: u64 = 0u64
+        while i < base_n {
+            v.push(base[i])
+            i += 1u64
+        }
+        return v
+    }
+    let fsl: [u8] = out.slice_mut(6u64, 8u64)
+    let _: bool = prim.write_u16_le(mut fsl, 0u64, S2C_EC_FLAG_HAS_MCP1)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly decodes an `S2CEnderChestUpdate` packet (both plain `flags == 0` and
+/// `MCP1`-bearing `flags == S2C_EC_FLAG_HAS_MCP1`).
+pub fn decode_s2c_ec_update_full(raw: [u8]) -> Option<DecodedEcUpdate> {
+    if raw.len() < S2C_EC_HEADER_BYTES || raw.len() > S2C_EC_MCP1_MAX_BYTES {
+        return .None
+    }
+    if (prim.read_u32_le(raw, 0u64) ?? 0u32) != WIRE_MAGIC {
+        return .None
+    }
+    let count: u16 = prim.read_u16_le(raw, 4u64) ?? 0xFFFFu16
+    let flags: u16 = prim.read_u16_le(raw, 6u64) ?? 0xFFFFu16
+    if count.to_u32() > ENDER_CHEST_SLOTS {
+        return .None
+    }
+    if flags == 0u16 {
+        let .Some(snap) = net_decode_slots(raw, S2C_EC_HEADER_BYTES, count) else { return .None }
+        return .Some(DecodedEcUpdate { snap, blobs: Vec.new<EcMetaBlob>() })
+    }
+    if flags != S2C_EC_FLAG_HAS_MCP1 {
+        return .None
+    }
+    let slots_end: u64 = S2C_EC_HEADER_BYTES + count.to_u64() * EC_SLOT_WIRE_BYTES
+    if raw.len() < slots_end + 4u64 {
+        return .None
+    }
+    let .Some(snap) = net_decode_slots(raw[0u64..slots_end], S2C_EC_HEADER_BYTES, count) else { return .None }
+    let .Some(blobs) = net_decode_blob_section(raw, slots_end, snap, count) else { return .None }
+    .Some(DecodedEcUpdate { snap, blobs: move blobs })
+}
+
+/// Encodes a checksummed `SBEC` v2 cache blob preserving canonical `MCP1` component patches
+/// (and clearing JVM-local `meta_id` integers so reloaded sessions always re-intern cleanly).
+pub fn encode_ec_cache_v2(snap: EnderChestSnapshot, blobs: [EcMetaBlob]) -> Vec<u8> {
+    let base: [u8; 772] = [0u8; 772]
+    let base_n: u64 = encode_ec_cache_blob_into(snap, true, mut base)
+    if blobs.len() == 0u64 || base_n == 0u64 {
+        let v: Vec<u8> = Vec.with_capacity<u8>(base_n)
+        let i: u64 = 0u64
+        while i < base_n {
+            v.push(base[i])
+            i += 1u64
+        }
+        return v
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_n + 64u64)
+    out.push_bytes(base[0u64..base_n])
+    let kept: u16 = net_push_blob_section(mut out, snap, blobs, CACHE_V2_MAX_BYTES)
+    if kept == 0u16 {
+        let v: Vec<u8> = Vec.with_capacity<u8>(base_n)
+        let i: u64 = 0u64
+        while i < base_n {
+            v.push(base[i])
+            i += 1u64
+        }
+        return v
+    }
+    let count: u16 = prim.read_u16_le(base, 6u64) ?? 0u16
+    let vsl: [u8] = out.slice_mut(4u64, 6u64)
+    let _: bool = prim.write_u16_le(mut vsl, 0u64, CACHE_VERSION_V2)
+    let total_len: u64 = out.len()
+    let csum: u64 = std.hash.xxh64(out.view_of()[CACHE_HEADER_BYTES..total_len], count.to_u64() ^ 0x5342_0002u64)
+    let csl: [u8] = out.slice_mut(8u64, 16u64)
+    let _: bool = prim.write_u64_le(mut csl, 0u64, csum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly decodes and verifies an `SBEC` v1 or v2 save blob.
+pub fn decode_ec_cache_any(raw: [u8]) -> Option<DecodedEcUpdate> {
+    if raw.len() < CACHE_HEADER_BYTES || raw.len() > CACHE_V2_MAX_BYTES {
+        return .None
+    }
+    if (prim.read_u32_le(raw, 0u64) ?? 0u32) != CACHE_MAGIC {
+        return .None
+    }
+    let ver: u16 = prim.read_u16_le(raw, 4u64) ?? 0u16
+    if ver == CACHE_VERSION {
+        let .Some(snap) = decode_ec_cache_blob(raw) else { return .None }
+        return .Some(DecodedEcUpdate { snap, blobs: Vec.new<EcMetaBlob>() })
+    }
+    if ver != CACHE_VERSION_V2 {
+        return .None
+    }
+    let count: u16 = prim.read_u16_le(raw, 6u64) ?? 0xFFFFu16
+    if count.to_u32() > ENDER_CHEST_SLOTS {
+        return .None
+    }
+    let slots_end: u64 = CACHE_HEADER_BYTES + count.to_u64() * EC_SLOT_WIRE_BYTES
+    if raw.len() < slots_end + 4u64 {
+        return .None
+    }
+    let want_csum: u64 = prim.read_u64_le(raw, 8u64) ?? 0u64
+    let got_csum: u64 = std.hash.xxh64(raw[CACHE_HEADER_BYTES..raw.len()], count.to_u64() ^ 0x5342_0002u64)
+    if want_csum != got_csum {
+        return .None
+    }
+    let .Some(snap) = net_decode_slots(raw[0u64..slots_end], CACHE_HEADER_BYTES, count) else { return .None }
+    let .Some(blobs) = net_decode_blob_section(raw, slots_end, snap, count) else { return .None }
+    .Some(DecodedEcUpdate { snap, blobs: move blobs })
+}
+
+/// Reads `player_id`'s authoritative 27-slot Ender Chest on a server hook.
+/// Returns `.None` when `player_id == 0`, absent, or called on a live client hook.
+pub fn server_read_ender_chest(player_id: u32) -> Option<EnderChestSnapshot> needs { marrow.WorldRead } {
+    if player_id == 0u32 {
+        return .None
+    }
+    let raw: [marrow.ContainerSlot; 27] = [marrow.container_slot_empty(); 27]
+    let total: u32 = marrow.WorldRead.player_ender_chest_slots(player_id, mut raw)
+    if total == 0u32 {
+        return .None
+    }
+    let snap: EnderChestSnapshot = EnderChestSnapshot.empty()
+    let lim: u64 = if total > ENDER_CHEST_SLOTS { ENDER_CHEST_SLOTS.to_u64() } else { total.to_u64() }
+    let i: u64 = 0u64
+    while i < lim {
+        let it: PreviewItem = preview_item_from_container_slot(raw[i])
+        if !preview_item_is_empty(it) && it.slot.to_u32() < ENDER_CHEST_SLOTS {
+            snap.slots[it.slot.to_u64()] = it
+        }
+        i += 1u64
+    }
+    .Some(snap)
+}
+
+/// Exports canonical, loot-seed-stripped `MCP1` patches for non-empty slots of `snap`
+/// (bounded to `EC_MAX_SLOT_MCP1_BYTES` per slot and `S2C_EC_MCP1_MAX_BYTES` total).
+pub fn export_ec_meta_blobs(snap: EnderChestSnapshot) -> Vec<EcMetaBlob> needs { marrow.WorldRead } {
+    let out: Vec<EcMetaBlob> = Vec.new<EcMetaBlob>()
+    let empty: [u8; 0] = []
+    let budget: u64 = S2C_EC_MCP1_MAX_BYTES - CACHE_MAX_BYTES - 4u64
+    let used: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 27u64 {
+        let it: PreviewItem = snap.slots[i]
+        if !preview_item_is_empty(it) && it.meta_id != META_ID_EMPTY && it.meta_id != META_ID_INVALID {
+            let need: i64 = marrow.WorldRead.component_export(it.meta_id, mut empty)
+            if need >= MCP1_MIN_BYTES.to_i64() && need.to_u64() <= EC_MAX_SLOT_MCP1_BYTES {
+                let n: u64 = need.to_u64()
+                if used + 8u64 + n <= budget {
+                    let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+                    let got: i64 = marrow.WorldRead.component_export(it.meta_id, mut buf.view_of_mut())
+                    if got == need {
+                        used += 8u64 + n
+                        out.push(EcMetaBlob { slot: i.to_u16(), bytes: move buf })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Interns exported `MCP1` blobs on the client via `Ui.component_intern_client` and updates
+/// `snap.slots[slot].meta_id`. When `clear_unmatched` is `true` (remote server or disk reload),
+/// slots without a successfully interned blob reset `meta_id = META_ID_EMPTY` so foreign or
+/// stale JVM-local IDs are never dereferenced.
+pub fn client_intern_ec_blobs(mut snap: EnderChestSnapshot, blobs: [EcMetaBlob], clear_unmatched: bool) needs { marrow.Ui } {
+    let matched: u32 = 0u32
+    let i: u64 = 0u64
+    while i < blobs.len() {
+        let s: u16 = blobs[i].slot
+        if s.to_u32() < ENDER_CHEST_SLOTS && !preview_item_is_empty(snap.slots[s.to_u64()]) {
+            let id: u32 = marrow.Ui.component_intern_client(blobs[i].bytes.view_of())
+            if id != META_ID_INVALID {
+                snap.slots[s.to_u64()].meta_id = id
+                matched = matched | (1u32 << s.to_u32())
+            }
+        }
+        i += 1u64
+    }
+    if clear_unmatched {
+        let s: u64 = 0u64
+        while s < 27u64 {
+            if (matched & (1u32 << s.to_u32())) == 0u32 {
+                snap.slots[s].meta_id = META_ID_EMPTY
+            }
+            s += 1u64
+        }
+    }
+}
+
+/// Exports `MCP1` metadata and sends `S2CEnderChestUpdate` strictly to `player_id` (the owner).
+pub fn server_send_ec_update_live(player_id: u32, snap: EnderChestSnapshot) -> bool needs { marrow.Net, marrow.WorldRead } {
+    if player_id == 0u32 {
+        return false
+    }
+    let blobs: Vec<EcMetaBlob> = export_ec_meta_blobs(snap)
+    let pkt: Vec<u8> = encode_s2c_ec_update_with_meta(snap, blobs.view_of())
+    if pkt.len() == 0u64 {
+        return false
+    }
+    marrow.Net.send_player(player_id, marrow.channel_hash(CH_S2C_EC_UPDATE), pkt.view_of())
+}
+
+/// Persists `snap` and its canonical `MCP1` blobs as `SBEC` v2 (or v1 when `blobs` is empty).
+pub fn ec_cache_save_with_blobs(snap: EnderChestSnapshot, blobs: [EcMetaBlob]) -> bool needs { marrow.Save } {
+    let raw: Vec<u8> = encode_ec_cache_v2(snap, blobs)
+    if raw.len() == 0u64 {
+        return false
+    }
+    let ok: bool = marrow.Save.save_blob(SAVE_KEY_EC_CACHE, raw.view_of())
+    if ok {
+        marrow.Save.mark_dirty()
+    }
+    ok
+}
+
+/// Loads and validates an `SBEC` v1 or v2 cache blob from `marrow.Save` (`SAVE_KEY_EC_CACHE`).
+pub fn ec_cache_load_full() -> Option<DecodedEcUpdate> needs { marrow.Save } {
+    let empty: [u8; 0] = []
+    let need: i64 = marrow.Save.load_blob(SAVE_KEY_EC_CACHE, mut empty)
+    if need < CACHE_HEADER_BYTES.to_i64() || need > CACHE_V2_MAX_BYTES.to_i64() {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Save.load_blob(SAVE_KEY_EC_CACHE, mut buf.view_of_mut())
+    if got != need {
+        return .None
+    }
+    decode_ec_cache_any(buf.view_of())
+}

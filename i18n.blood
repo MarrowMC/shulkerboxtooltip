@@ -62,6 +62,7 @@ pub fn tr_color_key(idx: u8) -> str needs { marrow.Assets } {
 /// Returns the built-in `en_us` string for `key`, or `key` itself if unknown.
 pub fn tr_fallback_en_us(key: str) -> str {
     if key == "gui.cancel" { return "Cancel" }
+    if key == "container.enderchest" { return "Ender Chest" }
     if key == "options.on" { return "ON" }
     if key == "options.off" { return "OFF" }
     if key == "container.shulkerbox.contains" { return "Contains %s stack(s)" }

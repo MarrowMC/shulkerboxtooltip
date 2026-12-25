@@ -7,7 +7,7 @@ Mod {
     side: .Both
     sdk: "^0.3.6"
     mc: ["26.4.1"]
-    caps: [.WorldRead, .Input, .Hud, .Assets, .Net, .Save]
+    caps: [.WorldRead, .Input, .Hud, .Assets, .Net, .Save, .MenuWrite]
     hooks: [
         .Init,
         .Shutdown,
@@ -21,7 +21,9 @@ Mod {
         .NetS2c,
         .WorldLoad,
         .ConfigReload,
-        .ClientCommand
+        .ClientCommand,
+        .ScreenMouse,
+        .ItemTooltip
     ]
     deps: []
 }

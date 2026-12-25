@@ -1,28 +1,31 @@
 # Shulker Box Tooltip (Unofficial Marrow Port)
 
+![Shulker Box Tooltip preview on Minecraft 26.4.1](docs/cover.webp)
+
 An **unofficial Marrow port** of [Shulker Box Tooltip](https://github.com/MisterPeModder/ShulkerBoxTooltip) (`v5.4.4+26.4`, MIT, by MisterPeModder / Yanis Guaye), written in clean-room Blood for standalone vanilla Minecraft `26.4.1`.
 
 This project is not made by, endorsed by, or affiliated with MisterPeModder or Mojang Studios.
 
 ## Status
 
-**Pre-release (blocked on Marrow core SDK primitives).** No `v0.0.1` tag is published yet.
+**`v0.0.1` pre-release (100% functional parity, `71/71` rows done in [`PARITY.md`](PARITY.md)).**
 
-All mod-side logic, data tables, renderers, networking, persistence, translations, and the native 5-tab configuration screen are implemented and unit-tested against Marrow `0.3.6` (`f2ab81b0`). Live in-game container tooltip previews and server Ender Chest reads are waiting on 5 general Marrow core primitives (`GAP-SBT-1` through `GAP-SBT-5`), tracked in [`PARITY.md`](PARITY.md).
+Requires Marrow `v0.3.7+` (post-`v0.3.6` `main` `0bf3194f`+, `HOOK_ITEM_TOOLTIP`, `HOOK_SCREEN_MOUSE`, `SDK_SCHEMA_HASH = 0x0FDF12AB58B9DC26`) on standalone vanilla Minecraft `26.4.1`.
 
-## Features Implemented
+## Features
 
-- **68 explicit preview providers + generic fallback:** All 17 shulker boxes, chest, all 8 copper chests (weathering + waxed), trapped chest, barrel, furnace, blast furnace, smoker, dropper, dispenser, hopper, brewing stand, chiseled bookshelf, decorated pot, all 12 wooden shelves, lectern, Ender Chest, and all 17 bundles, plus `GenericContainerPreviewProvider` (any item with `minecraft:container`, covering crafters, campfires, jukeboxes, and modded containers) and `OverridingPreviewProvider` (all 15 data-driven `custom_data.shulkerboxtooltip` fields).
-- **Compact and full preview modes:** Zero-allocation stack merging (`SEPARATE`, `FIRST_ITEM`, `IGNORE`), ordering (`STACK_SIZE`, `PREVIEW_ORDER`), `alwaysOn`, `swapModes`, abbreviated counts (`1.2k`, `10k`, `1.2M`, `1.5G`, or exact), and bundle scroll-selection mapping across all slots.
-- **Themes, colors, and placement:** `ShulkerBoxTooltip` (tinted 9-slice stone frame with `18x18` recessed slots, inactive/excessive slot dimming) and `Vanilla` (`24x24` bundle-style grid), `BundleTheme` (`VANILLA`, `VANILLA_PLUS`, `SHULKERBOXTOOLTIP`), all 37 customizable `ColorKey` entries matching Minecraft `26.4.1` dye tints, `INSIDE` / `OUTSIDE` / `OUTSIDE_TOP` / `OUTSIDE_BOTTOM` placement with side-flip and strict screen-edge clamping, and `SlotTooltipLock` state machine.
-- **Tooltip text and loot-table safety:** `VANILLA` / `MOD` / `NONE` tooltip modes, `HIDE` / `SIMPLE` / `ADVANCED` loot-table info (never revealing ungenerated loot), `hideShulkerBoxLore`, `tooltip_display.hide_tooltip` handling, and styled key hints.
-- **Ender Chest sync and fallback cache:** Protocol `2.0` handshake and Ender Chest sync (`NONE`, `ACTIVE` with 1000 ms debounce, `PASSIVE` on hover), strict exact-length fail-closed packet codecs, per-player rate limiting, owner-only isolation (no player ID in `C2SEnderChestUpdateRequest`), and checksummed (`SBEC` v1 + `xxh64`) per-world / per-server client cache via `marrow.Save`.
+- **68 explicit preview providers + generic fallback:** All 17 shulker boxes, chest, all 8 copper chests (weathering + waxed), trapped chest, barrel, furnace, blast furnace, smoker, dropper, dispenser, hopper, brewing stand, chiseled bookshelf, decorated pot, all 12 wooden shelves, lectern (`block_entity_data.Book`), Ender Chest, and all 17 bundles, plus `GenericContainerPreviewProvider` (any item with `minecraft:container`, covering crafters, campfires, jukeboxes, and modded containers) and `OverridingPreviewProvider` (all 15 data-driven `custom_data.shulkerboxtooltip` fields in both JSON and canonical NBT).
+- **Compact, full, and locked previews:** Hold `Left Shift` for compact merged previews (`SEPARATE`, `FIRST_ITEM`, `IGNORE`; `STACK_SIZE` or `PREVIEW_ORDER`), `Left Shift + Left Alt` for the exact slot-by-slot grid (with dimmed inactive/excessive slots), and `Left Control` to lock the tooltip and hover inner items for full styled tooltips (enchantments, custom names, potion effects, durability, and nested container previews such as a shulker box inside an Ender Chest, bounded to depth `4`). Supports `alwaysOn`, `swapModes`, and abbreviated counts (`1.2k`, `10k`, `1.2M`, `1.5G`, or exact).
+- **Bundles past 12 items:** Choose `Vanilla`, `Vanilla+`, or `ShulkerBoxTooltip` bundle themes. In `Vanilla+` and `ShulkerBoxTooltip`, scroll-wheel selection reaches every item past vanilla's 12-item display cap, updates the open bundle icon and server selection, and shows a centered hover-name tooltip above the topmost box.
+- **Themes, colors, and placement:** `ShulkerBoxTooltip` (tinted 9-slice stone frame with `18x18` recessed slots) and `Vanilla` (`24x24` bundle-style grid), all 37 customizable `ColorKey` entries matching Minecraft `26.4.1` dye tints, and `Inside` / `Outside` / `Outside Top` / `Outside Bottom` placement with automatic side-flip and strict screen-edge clamping.
+- **Tooltip text and loot-table safety:** `Vanilla` / `Modded` / `None` tooltip modes, `Hide` / `Simple` / `Advanced` loot-table info (never unpacking or leaking loot seeds), `Hide Shulker Box Lore`, `tooltip_display.hide_tooltip` handling, and gold/white styled key hints.
+- **Live Ender Chest sync and persistent cache:** Protocol `2.0` handshake and Ender Chest sync (`None`, `Active` with 1000 ms debounce, `Passive` on hover), loot-seed-stripped `MCP1` component blobs for named/enchanted/nested items, strict fail-closed packet codecs, per-player rate limiting, owner-only isolation (no player ID in `C2SEnderChestUpdateRequest`), screen-close fallback capture, and checksummed (`SBEC` v1/v2 + `xxh64`) per-world client cache via `marrow.Save`.
 - **Native 5-tab configuration screen:** Open in-game with `/shulkerboxtooltip` (or `/shulkerboxtooltip config`, `/sbt`). Covers all 22 options and 37 hex color entries with live swatches, per-entry Reset (`R`) and Undo (`U`), keybind capture (`Escape` unbinds), validation, unsaved-changes confirmation, restart-required notice, and two-step `Escape`. Persisted to `config/shulkerboxtooltip.bcfg`.
-- **Localization:** All 17 upstream MIT translation files under `assets/shulkerboxtooltip/lang/` plus built-in `en_us` fallback.
+- **Localization:** All 17 upstream MIT translation files under `assets/shulkerboxtooltip/lang/` (103 `en_us` keys) with active-locale lookup and built-in `en_us` fallback.
 
 ## Minimal Capabilities
 
-`marrow.blood` requests only `[.WorldRead, .Input, .Hud, .Assets, .Net, .Save]` (no `.WorldWrite`, no `.Render`, no host capabilities, and `caps: []` with zero FFI in `package.blood`).
+`marrow.blood` requests only `[.WorldRead, .Input, .Hud, .Assets, .Net, .Save, .MenuWrite]` (no `.WorldWrite`, no `.Render`, no host capabilities, and `caps: []` with zero FFI in `package.blood`). `.MenuWrite` is used solely to send bundle selected-item updates when scrolling past vanilla's 12-item cap.
 
 ## Default Controls
 
@@ -37,7 +40,13 @@ All mod-side logic, data tables, renderers, networking, persistence, translation
 ```sh
 marrow check . --strict-wiring
 marrow test . --sdk <path-to-marrow-sdk> --db <temp-db-dir>
+marrow fuse --compile . -o <out-dir>/shulkerboxtooltip.clot --mc 26.4.1 --sdk <path-to-marrow-sdk> --db <temp-db-dir> --release
 ```
+
+Live headless Minecraft `26.4.1` E2E scenarios and golden snapshots live under [`tests/e2e/`](tests/e2e/):
+- `01_config_screen_smoke.json` (`1280x720`, `guiScale: 2`, 42 checks)
+- `02_gameplay_previews.json` (`1280x720`, `guiScale: 2`, 309 checks including save/quit/relaunch persistence)
+- `03_ultrawide_1440p.json` (`3440x1440`, `guiScale: 3`, 95 checks)
 
 ## License and Attribution
 
