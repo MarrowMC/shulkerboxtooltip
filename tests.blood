@@ -1089,6 +1089,42 @@ test "renderer_full_vanilla_inner_and_selected_tooltips_and_extra_hooks" {
         on_hud_2d()
         let after_chat: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
         assert after_chat > 0u64
+
+        // If a foreign MarrowScreen replaces CONFIG_SCREEN_ID, do not draw over it,
+        // swallow Escape, or close the foreign screen.
+        marrow.sim_set_gui_screen(s, true, 0x4D54u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.event_cancelled = false
+        })
+        marrow.sim_advance_frame(s)
+        marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+        on_input()
+        let (foreign_open, foreign_sid, foreign_cancelled): (bool, u32, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u32, bool)>(s, |mut st: marrow.SimState| {
+            (st.gui_screen_open, st.gui_screen_id, st.event_cancelled)
+        })
+        assert foreign_open && foreign_sid == 0x4D54u32 && !foreign_cancelled
+        marrow.sim_advance_frame(s)
+        on_hud_2d()
+        let over_foreign: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
+        assert over_foreign == 0u64
+        on_client_tick()
+
+        // Same when a vanilla screen (screen_id == 0) replaces CONFIG_SCREEN_ID.
+        marrow.sim_set_gui_screen(s, false, 0u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.current_command_text = "/sbt"
+            st.event_cancelled = false
+        })
+        on_client_command()
+        on_client_tick()
+        marrow.sim_set_gui_screen(s, true, 0u32)
+        marrow.sim_advance_frame(s)
+        on_client_tick()
+        on_hud_2d()
+        let over_vanilla: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
+        assert over_vanilla == 0u64
+        let vanilla_still_open: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| st.gui_screen_open)
+        assert vanilla_still_open
         on_shutdown()
     }
 }
