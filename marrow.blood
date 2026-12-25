@@ -7,6 +7,24 @@ Mod {
     side: .Both
     sdk: "^0.3.8"
     mc: ["26.4.1"]
+    license: "MIT"
+    description: "Compact, full, and locked tooltip previews for shulker boxes, Ender Chests, bundles, and other containers, with live Ender Chest sync and a 5-tab config screen. Unofficial Marrow port of MisterPeModder/ShulkerBoxTooltip (v5.4.4+26.4)."
+    icon: "assets/shulkerboxtooltip/icon.png"
+    repo: "https://github.com/MarrowMC/shulkerboxtooltip"
+    homepage: "https://github.com/MarrowMC/shulkerboxtooltip"
+    issues: "https://github.com/MarrowMC/shulkerboxtooltip/issues"
+    authors: ["MarrowMC", "MisterPeModder (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/shulkerboxtooltip" },
+        Credit { name: "MisterPeModder (upstream)", role: "Author", homepage: "https://github.com/MisterPeModder/ShulkerBoxTooltip" },
+        Credit { name: "Upstream contributors (see THIRD_PARTY_NOTICES.md)", role: "Contributor", homepage: "https://github.com/MisterPeModder/ShulkerBoxTooltip" }
+    ]
+    links: [
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/shulkerboxtooltip" }
+    ]
+    has_config_screen: true
+    update_checker: true
+    namespaces: ["shulkerboxtooltip"]
     caps: [.WorldRead, .Input, .Hud, .Assets, .Net, .Save, .MenuWrite]
     hooks: [
         .Init,
@@ -23,7 +41,22 @@ Mod {
         .ConfigReload,
         .ClientCommand,
         .ScreenMouse,
-        .ItemTooltip
+        .ItemTooltip,
+        .ScreenLifecycle
+    ]
+    commands: [
+        Command {
+            name: "shulkerboxtooltip"
+            side: .Client
+            executable: true
+            children: ["config"]
+        },
+        Command {
+            name: "sbt"
+            side: .Client
+            executable: true
+            children: ["config"]
+        }
     ]
     deps: []
 }

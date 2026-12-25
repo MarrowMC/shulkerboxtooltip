@@ -2,13 +2,27 @@
 
 All notable changes to this unofficial Marrow port of Shulker Box Tooltip are recorded here.
 
-## 2026-12-25 v0.0.2
+## 2026-12-26 v0.0.2
 
-### Bug fixes
+### Highlights
 
-- The config screen no longer draws over, takes keys from, or closes the screen of another mod or a Minecraft screen that replaced it. ([#2](https://github.com/MarrowMC/shulkerboxtooltip/pull/2))
+- **Open Settings from Mod Menu**: Click the Configure button for Shulker Box Tooltip in Mod Menu from either the Title Screen or the Pause Menu to open the native 5-tab config screen and return cleanly to Mod Menu when you close it. ([#4](https://github.com/MarrowMC/shulkerboxtooltip/pull/4))
+- **Mod Menu Icon, Metadata, and Command Registration**: Browse a clean-room 64x64 pixel-art icon, description, license, author credits, and project links in Mod Menu, and get client-side command registration for `/shulkerboxtooltip [config]` and `/sbt [config]`. ([#4](https://github.com/MarrowMC/shulkerboxtooltip/pull/4))
+- **Safe Config Screen Ownership**: The config screen now tracks its own screen ID so it never draws over, captures keys from, or closes another mod's screen or a vanilla screen that replaced it. ([#2](https://github.com/MarrowMC/shulkerboxtooltip/pull/2))
 
-Requires Marrow `v0.3.8+`.
+### Config & UI
+
+#### Improvements
+
+- Added `MCAT` manifest metadata (`has_config_screen: true`, `update_checker: true`, `description`, `license`, `authors`, `contributors`, `repo`, `homepage`, `issues`, `links`, `namespaces`, and `icon: "assets/shulkerboxtooltip/icon.png"`) with an original clean-room 64x64 RGBA pixel-art icon. ([#4](https://github.com/MarrowMC/shulkerboxtooltip/pull/4))
+- Wired `.ScreenLifecycle` (`on_screen_lifecycle`) for `SCREEN_EVENT_OPEN_CONFIG` using `Ui.open_local_screen_ex` with `SCREEN_FLAG_ALLOW_OVER_MENU` and `SCREEN_FLAG_MENU_BG` (plus `SCREEN_FLAG_PAUSE` in-world), cleared widget focus on close, guarded suspended screens, and handled external `SCREEN_EVENT_CLOSE`. ([#4](https://github.com/MarrowMC/shulkerboxtooltip/pull/4))
+- Declared client-side `commands:` entries for `/shulkerboxtooltip [config]` and `/sbt [config]` in `marrow.blood`, and bumped `sdk` to `^0.3.8` for Marrow `v0.3.8` / `v0.3.9`. ([#3](https://github.com/MarrowMC/shulkerboxtooltip/pull/3), [#4](https://github.com/MarrowMC/shulkerboxtooltip/pull/4))
+
+#### Bug fixes
+
+- Guarded config screen rendering, input handling, and closing by `CONFIG_SCREEN_ID` so it no longer draws over, takes keys from, or closes another mod's screen or a Minecraft screen that replaced it. ([#2](https://github.com/MarrowMC/shulkerboxtooltip/pull/2))
+
+**Note:** Unofficial Marrow port of [MisterPeModder/ShulkerBoxTooltip](https://github.com/MisterPeModder/ShulkerBoxTooltip) `v5.4.4+26.4` (`MIT`), not made by, endorsed by, or affiliated with the upstream authors. Original mod by Yanis Guaye (MisterPeModder) and upstream contributors (see `THIRD_PARTY_NOTICES.md`).
 
 **Full Changelog**: https://github.com/MarrowMC/shulkerboxtooltip/compare/v0.0.1...v0.0.2
 

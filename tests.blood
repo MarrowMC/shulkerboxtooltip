@@ -1467,3 +1467,107 @@ test "live_item_tooltip_lock_inner_tooltip_ec_sync_and_bundle_scroll_on_simhost"
         on_shutdown()
     }
 }
+
+test "screen_lifecycle_open_config_and_return" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = 640i32
+        st.viewport_h = 360i32
+    })
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // Simulate Mod Menu (0x4D4D) open on the Title Screen (no world loaded).
+        marrow.sim_set_gui_screen(s, true, 0x4D4Du32)
+
+        // 1. Wrong target mod hash is ignored.
+        marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG,
+            screen_kind: marrow.SCREEN_KIND_MARROW,
+            flags: 0u32,
+            width: 640u16,
+            height: 360u16,
+            class_hash: 0u64,
+            parent_class_hash: 0u64,
+            target_mod_hash: prim.id_hash_full("other_mod"),
+        }))
+        on_screen_lifecycle()
+        let sid_ignored: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| st.gui_screen_id)
+        assert sid_ignored == 0x4D4Du32
+
+        // 2. Matching target on Title Screen pushes over Mod Menu with ALLOW_OVER_MENU | MENU_BG.
+        marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG,
+            screen_kind: marrow.SCREEN_KIND_MARROW,
+            flags: 0u32,
+            width: 640u16,
+            height: 360u16,
+            class_hash: 0u64,
+            parent_class_hash: 0u64,
+            target_mod_hash: prim.id_hash_full(MOD_ID),
+        }))
+        on_screen_lifecycle()
+        marrow.sim_set_screen_event(s, .None)
+        let (sid_title, flags_title, depth_title): (u32, u32, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u32, u32, u64)>(s, |mut st: marrow.SimState| {
+            (st.gui_screen_id, st.screen_meta.screen_flags, st.screen_meta.screen_stack.len())
+        })
+        assert sid_title == CONFIG_SCREEN_ID.to_u32()
+        assert flags_title == (marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG)
+        assert depth_title == 1u64
+
+        marrow.sim_advance_frame(s)
+        on_hud_2d()
+        let draws_title: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
+        assert draws_title > 0u64
+
+        // Escape closes our ConfigScreen and pops back to Mod Menu (0x4D4D).
+        marrow.sim_advance_frame(s)
+        marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+        on_input()
+        let (open_after, sid_after): (bool, u32) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u32)>(s, |mut st: marrow.SimState| {
+            (st.gui_screen_open, st.gui_screen_id)
+        })
+        assert open_after && sid_after == 0x4D4Du32
+
+        // 3. Matching target in-world (Pause Menu -> Mod Menu) adds SCREEN_FLAG_PAUSE.
+        marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG,
+            screen_kind: marrow.SCREEN_KIND_MARROW,
+            flags: marrow.SCREEN_EV_IN_WORLD,
+            width: 640u16,
+            height: 360u16,
+            class_hash: 0u64,
+            parent_class_hash: 0u64,
+            target_mod_hash: prim.id_hash_full(MOD_ID),
+        }))
+        on_screen_lifecycle()
+        marrow.sim_set_screen_event(s, .None)
+        let flags_world: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| st.screen_meta.screen_flags)
+        assert flags_world == (marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG)
+
+        marrow.sim_advance_frame(s)
+        on_hud_2d()
+
+        // 4. External SCREEN_EVENT_CLOSE clears open state without drawing on the next frame.
+        marrow.sim_set_gui_screen(s, false, 0u32)
+        marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_CLOSE,
+            screen_kind: marrow.SCREEN_KIND_MARROW,
+            flags: marrow.SCREEN_EV_IN_WORLD,
+            width: 640u16,
+            height: 360u16,
+            class_hash: 0u64,
+            parent_class_hash: 0u64,
+            target_mod_hash: 0u64,
+        }))
+        on_screen_lifecycle()
+        marrow.sim_set_screen_event(s, .None)
+        marrow.sim_advance_frame(s)
+        on_hud_2d()
+        let draws_closed: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
+        assert draws_closed == 0u64
+
+        on_shutdown()
+    }
+}

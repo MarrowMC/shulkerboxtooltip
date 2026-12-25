@@ -3,7 +3,7 @@
 - **Upstream:** `https://github.com/MisterPeModder/ShulkerBoxTooltip`
 - **Pinned branch / tag / commit:** `26.4.x` / `v5.4.4+26.4` / `93da9fd282ebb1cc269971520cec91a8fb01561c`
 - **Upstream license:** MIT (`LICENSE-UPSTREAM`, blob `181b149446097728ab6d73357d08868cbf78d6e1`)
-- **Target:** Standalone vanilla Minecraft `26.4.1`, Marrow SDK `^0.3.8` (verified live on snapshot `0bf3194f`, `SDK_SCHEMA_HASH = 0x0FDF12AB58B9DC26`, `ABI_SCHEMA_HASH = 0xDB550342981E9415`, `SDK_OP_COUNT = 414`, `HOOK_ACTIVE_COUNT = 51`)
+- **Target:** Standalone vanilla Minecraft `26.4.1`, Marrow SDK `^0.3.8` (verified live on Marrow `v0.3.9` / snapshot `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`)
 - **Resource namespace:** `shulkerboxtooltip`
 - **Parity summary:** **71/71 applicable rows `done`** (7 `n/a` zero-count surfaces, `0` remaining, `0` blocked).
 
@@ -128,13 +128,13 @@ Note on `crafter`, `campfire`, and `jukebox`: in upstream `ShulkerBoxTooltip.jav
 | 12. Visuals / GUI sprites | 1 (`shulker_box_tooltip.png`) | done | Replaced with clean-room Marrow `SPR_PANEL_LIGHT` + `SPR_SLOT_LIGHT` 9-slice bevels tinted in RGBA; `icon.png`/`banner.png` excluded |
 | 13. Audio | 0 | n/a | No sounds in upstream |
 | 14. Localization | 17 `lang/*.json` (103 `en_us` keys) | done | All 17 files included verbatim under MIT; active-locale lookup with built-in `en_us` fallback in `i18n.blood` |
-| 15. Cross-mod interop | `ShulkerBoxTooltipApi` | done | `ProviderRegistry` supports priority registration; `ConfigScreen` publishes HUD exclusion rects for `JEI` |
+| 15. Cross-mod interop | `ShulkerBoxTooltipApi`, `ModMenu` | done | `ProviderRegistry` supports priority registration; `MCAT` metadata + `has_config_screen: true` + `SCREEN_EVENT_OPEN_CONFIG` wired for Mod Menu; `ConfigScreen` publishes HUD exclusion rects for `JEI` |
 | 16. Security & invariants | - | done | Owner-only EC sync, no player ID in C2S request, `sender_id == 0` rejected, rate limits, 1000 ms debounce, bounded slots (`256`) & depth (`4`), saturating `i64` merge, fail-closed codecs & `SBEC` v1/v2 `xxh64` checksum, loot-table seeds and contents never leaked, session-only UI state |
 
 ## Platform Notes and Verification
 
 - **Intentional sandbox difference:** The `Exit Minecraft` button in the restart-required modal is omitted because unprivileged Marrow mods cannot call `Minecraft.stop()`.
-- **Optional mod-drawer entrypoint:** Upstream's optional `ModMenu` button is replaced by `/shulkerboxtooltip` and `/sbt` in `v0.0.1`; optional `OPEN_CONFIG` mod-drawer wiring is planned for a later version once that shared hook lands.
+- **Mod Menu integration:** `v0.0.2` wires `MCAT` metadata, a clean-room 64x64 pixel-art icon (`assets/shulkerboxtooltip/icon.png`), `has_config_screen: true`, and `SCREEN_EVENT_OPEN_CONFIG` (`SCREEN_FLAG_ALLOW_OVER_MENU`) so clicking Configure in Mod Menu opens `ConfigScreen` from both the Title Screen and the Pause Menu and returns cleanly on close.
 - **Verification (`0bf3194f`, Minecraft `26.4.1`):**
   - `marrow check . --strict-wiring`: 1 package, 6 edges, 0 cycles, 0 violations.
   - `marrow test .`: `20/20` passed (including `@budget(max_heap_allocs: 0)` hot-path checks and codec/NBT/layout/merge edge cases).

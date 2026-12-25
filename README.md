@@ -10,7 +10,7 @@ This project is not made by, endorsed by, or affiliated with MisterPeModder or M
 
 **`v0.0.2` pre-release (100% functional parity, `71/71` rows done in [`PARITY.md`](PARITY.md)).**
 
-Requires Marrow `v0.3.8+` (`HOOK_ITEM_TOOLTIP`, `HOOK_SCREEN_MOUSE`, `SDK_SCHEMA_HASH = 0xEFD215AE648041DD`) on standalone vanilla Minecraft `26.4.1`.
+Requires Marrow `v0.3.8+` (verified on `v0.3.9`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`, with `HOOK_ITEM_TOOLTIP`, `HOOK_SCREEN_MOUSE`, and `HOOK_SCREEN_LIFECYCLE`) on standalone vanilla Minecraft `26.4.1`.
 
 ## Features
 
@@ -20,7 +20,7 @@ Requires Marrow `v0.3.8+` (`HOOK_ITEM_TOOLTIP`, `HOOK_SCREEN_MOUSE`, `SDK_SCHEMA
 - **Themes, colors, and placement:** `ShulkerBoxTooltip` (tinted 9-slice stone frame with `18x18` recessed slots) and `Vanilla` (`24x24` bundle-style grid), all 37 customizable `ColorKey` entries matching Minecraft `26.4.1` dye tints, and `Inside` / `Outside` / `Outside Top` / `Outside Bottom` placement with automatic side-flip and strict screen-edge clamping.
 - **Tooltip text and loot-table safety:** `Vanilla` / `Modded` / `None` tooltip modes, `Hide` / `Simple` / `Advanced` loot-table info (never unpacking or leaking loot seeds), `Hide Shulker Box Lore`, `tooltip_display.hide_tooltip` handling, and gold/white styled key hints.
 - **Live Ender Chest sync and persistent cache:** Protocol `2.0` handshake and Ender Chest sync (`None`, `Active` with 1000 ms debounce, `Passive` on hover), loot-seed-stripped `MCP1` component blobs for named/enchanted/nested items, strict fail-closed packet codecs, per-player rate limiting, owner-only isolation (no player ID in `C2SEnderChestUpdateRequest`), screen-close fallback capture, and checksummed (`SBEC` v1/v2 + `xxh64`) per-world client cache via `marrow.Save`.
-- **Native 5-tab configuration screen:** Open in-game with `/shulkerboxtooltip` (or `/shulkerboxtooltip config`, `/sbt`). Covers all 22 options and 37 hex color entries with live swatches, per-entry Reset (`R`) and Undo (`U`), keybind capture (`Escape` unbinds), validation, unsaved-changes confirmation, restart-required notice, and two-step `Escape`. Persisted to `config/shulkerboxtooltip.bcfg`.
+- **Native 5-tab configuration screen:** Open from Mod Menu's Configure button (Title Screen or Pause Menu) or in-game with `/shulkerboxtooltip` (or `/shulkerboxtooltip config`, `/sbt`). Covers all 22 options and 37 hex color entries with live swatches, per-entry Reset (`R`) and Undo (`U`), keybind capture (`Escape` unbinds), validation, unsaved-changes confirmation, restart-required notice, and two-step `Escape`. Persisted to `config/shulkerboxtooltip.bcfg`.
 - **Localization:** All 17 upstream MIT translation files under `assets/shulkerboxtooltip/lang/` (103 `en_us` keys) with active-locale lookup and built-in `en_us` fallback.
 
 ## Minimal Capabilities

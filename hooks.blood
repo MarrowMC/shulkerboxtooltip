@@ -215,6 +215,7 @@ priv fn hk_is_own_config_screen() -> bool needs { marrow.Ui } {
 priv fn hk_close_own_config_screen(mut st: LiveState) needs { marrow.Ui } {
     config_screen_reset(mut st.config_screen)
     if hk_is_own_config_screen() {
+        marrow.Ui.set_focus(0u64)
         let _: bool = marrow.Ui.close_local_screen()
     }
 }
@@ -776,7 +777,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Ass
     hk_try_flush_pending_open(mut sl[0u64], true)
 
     // If the host closed or replaced our MarrowScreen externally, clear state without closing the other screen.
-    if sl[0u64].config_screen.open {
+    if sl[0u64].config_screen.open && !marrow.Ui.is_screen_suspended() {
         let host_open: bool = marrow.Ui.gui_screen_open()
         let sid: u32 = marrow.Ui.gui_screen_id()
         if host_open && sid == CONFIG_SCREEN_ID.to_u32() {
@@ -860,6 +861,53 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
     }
     marrow.state_release<StateAnchor>(move lease)
     marrow.Core.cancel_event()
+}
+
+/// Screen lifecycle hook (`HOOK_SCREEN_LIFECYCLE`): opens the native `ConfigScreen`
+/// when Mod Menu (or `Ui.open_mod_config`) dispatches `SCREEN_EVENT_OPEN_CONFIG` for
+/// `shulkerboxtooltip`, and clears stale session state on external `SCREEN_EVENT_CLOSE`.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind == marrow.SCREEN_EVENT_OPEN_CONFIG {
+        if ev.target_mod_hash != prim.id_hash_full(MOD_ID) {
+            return
+        }
+        let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if !sl[0u64].initialized {
+            let loaded: Config = config_load()
+            sl[0u64].saved_cfg = loaded
+            sl[0u64].active_cfg = loaded
+            sl[0u64].initialized = true
+        }
+        let flags: u32 = if (ev.flags & marrow.SCREEN_EV_IN_WORLD) == 0u32 {
+            marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG
+        } else {
+            marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG
+        }
+        if marrow.Ui.open_local_screen_ex(CONFIG_SCREEN_ID, flags) {
+            let saved: Config = sl[0u64].saved_cfg
+            config_screen_open(mut sl[0u64].config_screen, saved)
+            sl[0u64].pending_open_ticks = 0u32
+            sl[0u64].frame_preview.active = false
+            hk_unlock_slot(mut sl[0u64])
+        }
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    if ev.kind == marrow.SCREEN_EVENT_CLOSE {
+        if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            if sl[0u64].config_screen.open
+                && sl[0u64].config_screen.open_grace_ticks == 0u32
+                && !marrow.Ui.is_screen_suspended()
+                && !hk_is_own_config_screen()
+            {
+                config_screen_reset(mut sl[0u64].config_screen)
+            }
+            marrow.state_release<StateAnchor>(move lease)
+        }
+    }
 }
 
 /// Screen mouse hook (`HOOK_SCREEN_MOUSE`): allows scrolling through ALL items in an enhanced
@@ -1159,6 +1207,10 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, 
             sl[0u64].frame_preview.active = false
             let act: ConfigScreenAction = config_screen_render(mut sl[0u64].config_screen)
             hk_apply_config_action(mut sl[0u64], act)
+            marrow.state_release<StateAnchor>(move lease)
+            return
+        }
+        if marrow.Ui.is_screen_suspended() {
             marrow.state_release<StateAnchor>(move lease)
             return
         }
