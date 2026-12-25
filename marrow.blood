@@ -3,9 +3,9 @@
 Mod {
     id: "shulkerboxtooltip"
     name: "Shulker Box Tooltip (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     side: .Both
-    sdk: "^0.3.6"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     caps: [.WorldRead, .Input, .Hud, .Assets, .Net, .Save, .MenuWrite]
     hooks: [
