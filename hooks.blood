@@ -1,22 +1,44 @@
 namespace shulkerboxtooltip
 
 // Canonical 0-argument SDK v3 hook entrypoints matching `marrow.blood`:
-//   caps:  [.WorldRead, .Input, .Hud, .Assets, .Net, .Save]
+//   caps:  [.WorldRead, .Input, .Hud, .Assets, .Net, .Save, .MenuWrite]
 //   hooks: [.Init, .Shutdown, .ClientTick, .ServerTick, .Hud2d, .Input,
 //           .PlayerJoin, .PlayerLeave, .NetC2s, .NetS2c, .WorldLoad,
-//           .ConfigReload, .ClientCommand]
+//           .ConfigReload, .ClientCommand, .ScreenMouse, .ItemTooltip]
 //
-// All mutable state lives on the heap inside `std.Box<LiveState>`, anchored in
-// the mod's `marrow.Core` slot via `marrow.StateLease` (8-byte anchor, keeping
-// Windows JVM render-thread stack frames tiny).
-//
-// Core-first integration note (snapshot `f2ab81b0`, SDK 0.3.6):
-// Live vanilla-slot hover detection, `ItemStack` container/bundle/loot/BE/custom_data
-// reads, vanilla tooltip line/suppression/reservation/lock hooks, server-side
-// `PlayerEnderChestContainer` reads, and bundle scroll selection are cleanly
-// factored at the `render_preview_for_stack` and `server_send_ec_update` seams
-// and await Marrow core primitives `GAP-SBT-1` through `GAP-SBT-5` (see `PARITY.md`).
-// No fake data, `Admin.exec_cmd`, or polling workarounds are used.
+// All mutable state and large scratch buffers live on the heap inside
+// `std.Box<LiveState>`, anchored in the mod's `marrow.Core` slot via
+// `marrow.StateLease` (8-byte anchor, keeping Windows JVM render-thread
+// stack frames well under 16 KiB).
+
+/// Per-frame preview staged in `on_item_tooltip` and rendered post-GUI in `on_hud_2d`
+/// using the exact same-frame `Ui.tooltip_placed_rect(slot_tag)`.
+pub struct FramePreview {
+    /// Whether a preview was staged during the current frame's `on_item_tooltip`.
+    pub active: bool
+    /// Per-frame `slot_tag` returned by `marrow.tooltip_reserve_image`.
+    pub slot_tag: u32
+    /// Extracted stack metadata (including overrides and loot/bundle state).
+    pub meta: PreviewStackMeta
+    /// Non-empty child stacks of the staged container/bundle/lectern/Ender Chest.
+    pub items: Vec<PreviewItem>
+    /// Key snapshot captured when `on_item_tooltip` reserved the spacer.
+    pub keys: PreviewKeyState
+    /// Whether the tooltip is currently pinned by `SlotTooltipLock`.
+    pub is_locked: bool
+}
+
+/// Returns an inactive `FramePreview`.
+pub fn FramePreview.empty() -> FramePreview {
+    FramePreview {
+        active: false
+        slot_tag: 0u32
+        meta: PreviewStackMeta.new(0u64)
+        items: Vec.with_capacity<PreviewItem>(32u64)
+        keys: PreviewKeyState.idle()
+        is_locked: false
+    }
+}
 
 /// Heap-allocated resident state for `shulkerboxtooltip`.
 pub struct LiveState {
@@ -30,6 +52,8 @@ pub struct LiveState {
     pub keys: PreviewKeyState
     /// Active slot-tooltip lock state (`SlotTooltipLock`).
     pub slot_lock: SlotLockState
+    /// Whether the host currently holds an active `Ui.tooltip_lock_slot` pin.
+    pub host_lock_active: bool
     /// Previous hovered stack identity for `onInventoryAccessStart` edge detection.
     pub prev_hover_hash: u64
     /// Previous hovered stack `meta_id`.
@@ -48,12 +72,32 @@ pub struct LiveState {
     pub has_sent_ec_req: bool
     /// Client-side Ender Chest synced snapshot and persisted fallback cache.
     pub ec_cache: EnderChestCache
+    /// Canonical `MCP1` blobs corresponding to `ec_cache.cached` (for `SBEC` v2 persistence).
+    pub cached_ec_blobs: Vec<EcMetaBlob>
+    /// Whether `cached_ec_blobs` loaded during `on_world_load` still need client interning.
+    pub pending_ec_intern: bool
+    /// Whether an Ender Chest container screen is currently open on the client.
+    pub open_ec_active: bool
+    /// `container_id` of the currently observed open Ender Chest screen.
+    pub open_ec_cid: i32
+    /// Last captured `state_id` of the open Ender Chest screen.
+    pub open_ec_state_id: i32
+    /// Latest observed 27-slot snapshot of the open Ender Chest screen.
+    pub open_ec_snap: EnderChestSnapshot
     /// Server-side per-player handshake, rate-limit, and debounce tracker.
     pub server_sync: ServerSyncState
     /// Session-only native configuration screen state (never persisted).
     pub config_screen: ConfigScreenState
+    /// Preview staged by `on_item_tooltip` for same-frame `on_hud_2d` rendering.
+    pub frame_preview: FramePreview
     /// Reusable compact-merge scratch buffer (avoids per-frame heap allocations).
     pub merge_scratch: Vec<MergedStack>
+    /// Reusable `ContainerSlot` query scratch buffer (256 entries, heap-allocated).
+    pub cslot_scratch: Vec<marrow.ContainerSlot>
+    /// Reusable `StackHandle` scratch buffer for `Ui.menu_slots` (heap-allocated).
+    pub menu_scratch: Vec<marrow.StackHandle>
+    /// Reusable `S2CEnderChestUpdate` receive buffer (64 KiB, heap-allocated).
+    pub ec_recv_scratch: Vec<u8>
     /// Remaining client ticks to open `ConfigScreen` once `ChatScreen` closes (`0` when idle).
     pub pending_open_ticks: u32
     /// Last observed `Escape` key state for edge-safe handling in `on_input`.
@@ -77,6 +121,7 @@ pub fn LiveState.new() -> LiveState {
         providers: ProviderRegistry.vanilla()
         keys: PreviewKeyState.idle()
         slot_lock: SlotLockState.new()
+        host_lock_active: false
         prev_hover_hash: 0u64
         prev_hover_meta: 0u32
         was_preview_accessed: false
@@ -86,9 +131,19 @@ pub fn LiveState.new() -> LiveState {
         last_ec_req_ms: 0u64
         has_sent_ec_req: false
         ec_cache: EnderChestCache.new()
+        cached_ec_blobs: Vec.new<EcMetaBlob>()
+        pending_ec_intern: false
+        open_ec_active: false
+        open_ec_cid: -1i32
+        open_ec_state_id: -1i32
+        open_ec_snap: EnderChestSnapshot.empty()
         server_sync: ServerSyncState.new()
         config_screen: ConfigScreenState.new()
+        frame_preview: FramePreview.empty()
         merge_scratch: Vec.filled<MergedStack>(MAX_PREVIEW_SLOTS.to_u64(), merged_stack_empty())
+        cslot_scratch: Vec.filled<marrow.ContainerSlot>(MAX_PREVIEW_SLOTS.to_u64(), marrow.container_slot_empty())
+        menu_scratch: Vec.filled<marrow.StackHandle>(marrow.MENU_MAX_SLOTS.to_u64(), marrow.stack_handle_empty())
+        ec_recv_scratch: Vec.filled<u8>(S2C_EC_MCP1_MAX_BYTES, 0u8)
         pending_open_ticks: 0u32
         prev_esc_down: false
         initialized: false
@@ -106,12 +161,29 @@ priv fn hk_now_ms() -> u64 needs { marrow.Core } {
 priv fn hk_clear_transient_ui(mut st: LiveState) {
     config_screen_reset(mut st.config_screen)
     slot_lock_reset(mut st.slot_lock)
+    st.host_lock_active = false
+    st.frame_preview.active = false
+    st.frame_preview.slot_tag = 0u32
+    st.frame_preview.items.clear()
+    st.open_ec_active = false
+    st.open_ec_cid = -1i32
+    st.open_ec_state_id = -1i32
     st.prev_hover_hash = 0u64
     st.prev_hover_meta = 0u32
     st.was_preview_accessed = false
     st.keys = PreviewKeyState.idle()
     st.pending_open_ticks = 0u32
     st.prev_esc_down = false
+}
+
+priv fn hk_unlock_slot(mut st: LiveState) needs { marrow.Ui } {
+    if st.slot_lock.locked {
+        slot_lock_reset(mut st.slot_lock)
+    }
+    if st.host_lock_active {
+        let _: bool = marrow.Ui.tooltip_lock_slot(0i32, -1i32, 0i32, 0i32, false)
+        st.host_lock_active = false
+    }
 }
 
 priv fn hk_try_flush_pending_open(mut st: LiveState, decrement: bool) needs { marrow.Ui } {
@@ -222,6 +294,195 @@ pub fn client_on_hover_stack(mut st: LiveState, item_hash: u64, meta_id: u32, ki
     false
 }
 
+/// Loads `PreviewStackMeta` and non-empty child `PreviewItem`s for `(item_hash, meta_id)`
+/// using `WorldRead.item_container_*` / `component_read` (or `ec_cache` for Ender Chests).
+/// Never unpacks loot tables and never reads or exposes `SeededContainerLoot.seed()`.
+pub fn load_stack_preview_data(
+    providers: ProviderRegistry,
+    cfg: Config,
+    ec_cache: EnderChestCache,
+    item_hash: u64,
+    meta_id: u32,
+    hide_tooltip_flag: bool,
+    mut cslot_scratch: [marrow.ContainerSlot],
+    mut out_items: Vec<PreviewItem>,
+) -> PreviewStackMeta needs { marrow.WorldRead } {
+    out_items.clear()
+    let meta: PreviewStackMeta = PreviewStackMeta.new(item_hash)
+    meta.meta_id = meta_id
+    meta.has_owner = true
+    meta.ec_has_cache = ec_cache.has_cached
+    if hide_tooltip_flag {
+        meta.flags = meta.flags | META_FLAG_HIDE_TOOLTIP
+    }
+
+    let explicit: Option<ProviderSpec> = provider_lookup_hash(providers, item_hash)
+    if explicit is .Some(spec) {
+        if spec.kind == .EnderChest {
+            let snap: EnderChestSnapshot = ec_cache_active_snapshot(ec_cache, cfg)
+            let i: u64 = 0u64
+            while i < 27u64 {
+                if !preview_item_is_empty(snap.slots[i]) {
+                    out_items.push(snap.slots[i])
+                }
+                i += 1u64
+            }
+            // Still allow custom_data overrides and tooltip_display.hide_tooltip on Ender Chest items.
+            if meta_id != META_ID_EMPTY && meta_id != META_ID_INVALID {
+                if marrow.WorldRead.item_container_info(meta_id) is .Some(info) {
+                    if (info.flags & marrow.CONTAINER_INFO_HIDE_TOOLTIP) != 0u32 {
+                        meta.flags = meta.flags | META_FLAG_HIDE_TOOLTIP
+                    }
+                    if (info.flags & marrow.CONTAINER_INFO_HAS_CUSTOM_DATA) != 0u32
+                        && info.custom_data_bytes > 0u32
+                        && info.custom_data_bytes.to_u64() <= MAX_OVERRIDE_NBT_BYTES
+                    {
+                        meta.flags = meta.flags | META_FLAG_HAS_CUSTOM_DATA
+                        if hk_read_custom_overrides(meta_id, info.custom_data_bytes.to_u64()) is .Some(ov) {
+                            meta.overrides = move ov
+                        }
+                    }
+                }
+            }
+            return meta
+        }
+    }
+
+    if meta_id == META_ID_EMPTY || meta_id == META_ID_INVALID {
+        return meta
+    }
+    let .Some(info) = marrow.WorldRead.item_container_info(meta_id) else {
+        return meta
+    }
+    if (info.flags & marrow.CONTAINER_INFO_HAS_CONTAINER) != 0u32 {
+        meta.flags = meta.flags | META_FLAG_HAS_CONTAINER
+    }
+    if (info.flags & marrow.CONTAINER_INFO_HAS_BUNDLE) != 0u32 {
+        meta.flags = meta.flags | META_FLAG_HAS_BUNDLE
+        meta.bundle_size = info.slot_count
+        meta.bundle_selected_index = info.selected_index
+    }
+    if (info.flags & marrow.CONTAINER_INFO_HAS_LOOT_TABLE) != 0u32 {
+        meta.flags = meta.flags | META_FLAG_HAS_LOOT_TABLE
+    }
+    if (info.flags & marrow.CONTAINER_INFO_HAS_BLOCK_ENTITY_DATA) != 0u32 {
+        meta.flags = meta.flags | META_FLAG_HAS_BLOCK_ENTITY_DATA
+    }
+    if (info.flags & marrow.CONTAINER_INFO_HIDE_TOOLTIP) != 0u32 {
+        meta.flags = meta.flags | META_FLAG_HIDE_TOOLTIP
+    }
+    if (info.flags & marrow.CONTAINER_INFO_HAS_CUSTOM_DATA) != 0u32 {
+        meta.flags = meta.flags | META_FLAG_HAS_CUSTOM_DATA
+    }
+
+    if (meta.flags & META_FLAG_HIDE_TOOLTIP) != 0u32 {
+        return meta
+    }
+
+    // Only read loot table / custom_data / child slots if a provider can actually match.
+    let has_container: bool = (meta.flags & META_FLAG_HAS_CONTAINER) != 0u32
+    let matched: Option<ProviderSpec> = provider_lookup_stack(providers, item_hash, has_container, cfg.preview.generic_container_preview)
+    let .Some(spec) = matched else {
+        return meta
+    }
+
+    let has_loot: bool = (meta.flags & META_FLAG_HAS_LOOT_TABLE) != 0u32
+    if has_loot && info.loot_table_bytes > 0u32 {
+        let lt_buf: [u8; 256] = [0u8; 256]
+        let n: u32 = marrow.WorldRead.item_container_loot_table(meta_id, mut lt_buf)
+        if n > 0u32 {
+            let take: u64 = if n.to_u64() > 256u64 { 256u64 } else { n.to_u64() }
+            let s: str = std.text.from_utf8_slice(lt_buf[0u64..take]) ?? ""
+            if is_safe_identifier(s, MAX_LOOT_TABLE_BYTES) {
+                meta.loot_table_id = s
+            }
+        }
+    }
+
+    if (meta.flags & META_FLAG_HAS_CUSTOM_DATA) != 0u32
+        && info.custom_data_bytes > 0u32
+        && info.custom_data_bytes.to_u64() <= MAX_OVERRIDE_NBT_BYTES
+    {
+        if hk_read_custom_overrides(meta_id, info.custom_data_bytes.to_u64()) is .Some(ov) {
+            meta.overrides = move ov
+        }
+    }
+
+    // Never inspect child slots for a loot-table-backed RandomizableContainer.
+    if spec.can_use_loot_tables && has_loot {
+        return meta
+    }
+
+    // Skip reading bundle slots when bundle enhancements are disabled (VANILLA).
+    if spec.kind == .Bundle && cfg.preview.theme_bundle == .Vanilla {
+        return meta
+    }
+
+    if info.non_empty_count > 0u32 && cslot_scratch.len() > 0u64 {
+        let total: u32 = marrow.WorldRead.item_container_slots(meta_id, 0u32, mut cslot_scratch)
+        let copied: u64 = if total.to_u64() < cslot_scratch.len() { total.to_u64() } else { cslot_scratch.len() }
+        let start_shift: u32 = if spec.kind == .Bundle {
+            if meta.overrides.active_slot_count is .Some(act) {
+                let capped_act: u32 = clamp_u32(act, 0u32, BUNDLE_MAX_SLOTS)
+                if capped_act > meta.bundle_size { capped_act - meta.bundle_size } else { 0u32 }
+            } else {
+                0u32
+            }
+        } else {
+            0u32
+        }
+        let i: u64 = 0u64
+        while i < copied {
+            let it: PreviewItem = preview_item_from_container_slot(cslot_scratch[i])
+            if !preview_item_is_empty(it) {
+                let shifted: u32 = it.slot.to_u32() + start_shift
+                if shifted < MAX_PREVIEW_SLOTS {
+                    it.slot = shifted.to_u16()
+                    out_items.push(it)
+                }
+            }
+            i += 1u64
+        }
+    }
+    meta
+}
+
+priv fn hk_load_stack_preview(
+    mut st: LiveState,
+    item_hash: u64,
+    meta_id: u32,
+    hide_tooltip_flag: bool,
+    mut out_items: Vec<PreviewItem>,
+) -> PreviewStackMeta needs { marrow.WorldRead } {
+    let cfg: Config = st.active_cfg
+    let ec: EnderChestCache = st.ec_cache
+    let scratch: Vec<marrow.ContainerSlot> = std.mem.replace<Vec<marrow.ContainerSlot>>(mut st.cslot_scratch, Vec.new<marrow.ContainerSlot>())
+    let meta: PreviewStackMeta = load_stack_preview_data(
+        st.providers,
+        cfg,
+        ec,
+        item_hash,
+        meta_id,
+        hide_tooltip_flag,
+        mut scratch.view_of_mut(),
+        mut out_items,
+    )
+    st.cslot_scratch = move scratch
+    meta
+}
+
+priv fn hk_read_custom_overrides(meta_id: u32, byte_len: u64) -> Option<PreviewOverrides> needs { marrow.WorldRead } {
+    if byte_len == 0u64 || byte_len > MAX_OVERRIDE_NBT_BYTES {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    let got: i64 = marrow.WorldRead.component_read(meta_id, id_hash("minecraft:custom_data"), mut buf.view_of_mut())
+    if got <= 0i64 || got.to_u64() > buf.len() {
+        return .None
+    }
+    parse_preview_overrides_nbt(buf.view_of()[0u64..got.to_u64()])
+}
+
 /// Complete client preview-rendering pipeline for one resolved hovered stack.
 /// Reuses `st.merge_scratch` so compact merging performs zero heap allocations.
 pub fn render_preview_for_stack(
@@ -274,9 +535,10 @@ pub fn render_preview_for_stack(
         rp.full_row_size,
         rp.compact_row_size,
     )
+    let req_pos: PreviewPosition = if depth > 0u32 { .Outside } else { st.active_cfg.preview.position }
     let placement: PreviewPlacement = compute_preview_placement(
         metrics,
-        st.active_cfg.preview.position,
+        req_pos,
         image_x,
         image_y,
         tooltip_top_x,
@@ -303,6 +565,107 @@ pub fn render_preview_for_stack(
     )
 }
 
+priv fn hk_poll_ender_chest_screen(mut st: LiveState) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Save } {
+    let cur_info: Option<marrow.MenuInfo> = marrow.Ui.menu_info()
+    if cur_info is .Some(info) {
+        if st.open_ec_active && st.open_ec_cid != info.container_id {
+            hk_commit_open_ec(mut st)
+        }
+        if info.menu_type_hash == id_hash("minecraft:generic_9x3") && info.slot_count >= ENDER_CHEST_SLOTS {
+            let tk_buf: [u8; 256] = [0u8; 256]
+            let tk_n: u32 = marrow.Ui.menu_title_key(mut tk_buf)
+            let tk: str = if tk_n > 0u32 && tk_n <= 256u32 {
+                std.text.from_utf8_slice(tk_buf[0u64..tk_n.to_u64()]) ?? ""
+            } else {
+                ""
+            }
+            let tt: str = if tk.is_empty() {
+                let tt_buf: [u8; 256] = [0u8; 256]
+                let tt_n: u32 = marrow.Ui.menu_title(mut tt_buf)
+                if tt_n > 0u32 && tt_n <= 256u32 {
+                    std.text.from_utf8_slice(tt_buf[0u64..tt_n.to_u64()]) ?? ""
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            let loc_ec: str = if tk.is_empty() { tr("container.enderchest") } else { "" }
+            if is_ender_chest_menu(info.menu_type_hash, tk, tt, loc_ec) {
+                if !st.open_ec_active || st.open_ec_state_id != info.state_id {
+                    let raw: [marrow.StackHandle; 27] = [marrow.stack_handle_empty(); 27]
+                    let got: u32 = marrow.Ui.menu_slots(mut raw)
+                    let snap: EnderChestSnapshot = EnderChestSnapshot.empty()
+                    let lim: u64 = if got > 27u32 { 27u64 } else { got.to_u64() }
+                    let i: u64 = 0u64
+                    while i < lim {
+                        let sh: marrow.StackHandle = raw[i]
+                        if !marrow.stack_handle_is_empty(sh) {
+                            let meta_id: u32 = marrow.Ui.menu_item_meta(i.to_u32())
+                            let dmg: u32 = 0u32
+                            let max_dmg: u32 = 0u32
+                            let fl: u16 = 0u16
+                            if marrow.Ui.menu_item_details(i.to_u32()) is .Some(det) {
+                                max_dmg = det.max_damage
+                                dmg = if max_dmg > 0u32 && det.damage <= max_dmg { det.damage } else { 0u32 }
+                                if det.enchant_count > 0u32 {
+                                    fl = fl | ITEM_PREVIEW_FLAG_GLINT
+                                }
+                                if (det.flags & marrow.ITEM_FLAG_UNBREAKABLE) != 0u32 {
+                                    fl = fl | ITEM_PREVIEW_FLAG_UNBREAKABLE
+                                }
+                                if (det.flags & marrow.ITEM_FLAG_HAS_CONTAINER) != 0u32 {
+                                    fl = fl | ITEM_PREVIEW_FLAG_HAS_CONTAINER
+                                }
+                                if (det.flags & marrow.ITEM_FLAG_HAS_BUNDLE) != 0u32 {
+                                    fl = fl | ITEM_PREVIEW_FLAG_HAS_BUNDLE
+                                }
+                                if (det.flags & marrow.ITEM_FLAG_HAS_LOOT_TABLE) != 0u32 {
+                                    fl = fl | ITEM_PREVIEW_FLAG_HAS_LOOT_TABLE
+                                }
+                                if (det.flags & marrow.ITEM_FLAG_HIDE_TOOLTIP) != 0u32 {
+                                    fl = fl | ITEM_PREVIEW_FLAG_HIDE_TOOLTIP
+                                }
+                            }
+                            let cnt: i64 = if sh.amount > MAX_WIRE_STACK_COUNT.to_i64() { MAX_WIRE_STACK_COUNT.to_i64() } else { sh.amount }
+                            snap.slots[i] = PreviewItem {
+                                slot: i.to_u16()
+                                flags: fl
+                                count: cnt
+                                item_hash: sh.key.bits
+                                meta_id: if meta_id == META_ID_INVALID { META_ID_EMPTY } else { meta_id }
+                                damage: dmg
+                                max_damage: max_dmg
+                            }
+                        }
+                        i += 1u64
+                    }
+                    st.open_ec_active = true
+                    st.open_ec_cid = info.container_id
+                    st.open_ec_state_id = info.state_id
+                    st.open_ec_snap = snap
+                }
+                return
+            }
+        }
+    }
+    if st.open_ec_active {
+        hk_commit_open_ec(mut st)
+    }
+}
+
+priv fn hk_commit_open_ec(mut st: LiveState) needs { marrow.WorldRead, marrow.Save } {
+    let snap: EnderChestSnapshot = st.open_ec_snap
+    st.open_ec_active = false
+    st.open_ec_cid = -1i32
+    st.open_ec_state_id = -1i32
+    ec_cache_put_local(mut st.ec_cache, snap)
+    let blobs: Vec<EcMetaBlob> = export_ec_meta_blobs(snap)
+    let _: bool = ec_cache_save_with_blobs(snap, blobs.view_of())
+    st.cached_ec_blobs = move blobs
+    st.pending_ec_intern = false
+}
+
 /// One-time mod initialization: installs boxed `LiveState` and loads persisted config.
 pub fn on_init() needs { marrow.Core, marrow.Save } {
     let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
@@ -316,12 +679,12 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
     marrow.Core.log(marrow.LogLevel.Info, "shulkerboxtooltip initialized (68 providers, 37 colors)")
 }
 
-/// One-time mod shutdown: clears transient UI state and drops the boxed `LiveState`.
+/// One-time mod shutdown: flushes Ender Chest cache, clears transient UI, and drops `LiveState`.
 pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
     if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
         if sl[0u64].ec_cache.has_cached {
-            let _: bool = ec_cache_save(sl[0u64].ec_cache.cached)
+            let _: bool = ec_cache_save_with_blobs(sl[0u64].ec_cache.cached, sl[0u64].cached_ec_blobs.view_of())
         }
         hk_clear_transient_ui(mut sl[0u64])
         marrow.state_release<StateAnchor>(move lease)
@@ -351,17 +714,31 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
     sl[0u64].has_sent_ec_req = false
     sl[0u64].server_sync.clients.clear()
     sl[0u64].ec_cache = EnderChestCache.new()
-    if ec_cache_load() is .Some(snap) {
+    sl[0u64].cached_ec_blobs.clear()
+    sl[0u64].pending_ec_intern = false
+    if ec_cache_load_full() is .Some(dec) {
+        let DecodedEcUpdate { snap, blobs } = move dec
         ec_cache_put_local(mut sl[0u64].ec_cache, snap)
+        let has_blobs: bool = blobs.len() > 0u64
+        sl[0u64].cached_ec_blobs = move blobs
+        sl[0u64].pending_ec_intern = has_blobs
     }
     marrow.state_release<StateAnchor>(move lease)
 }
 
-/// Client tick: refreshes preview keys, detects remote session for handshake, and syncs screen close.
-pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net, marrow.Save } {
+/// Client tick: refreshes keys, interns reloaded EC cache `MCP1` blobs, attempts handshake,
+/// observes open Ender Chest screens for the fallback cache, and syncs screen/lock state.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Assets, marrow.Net, marrow.WorldRead, marrow.Save } {
     let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
     hk_refresh_keys(mut sl[0u64])
+
+    if sl[0u64].pending_ec_intern {
+        let snap: EnderChestSnapshot = sl[0u64].ec_cache.cached
+        client_intern_ec_blobs(mut snap, sl[0u64].cached_ec_blobs.view_of(), true)
+        sl[0u64].ec_cache.cached = snap
+        sl[0u64].pending_ec_intern = false
+    }
 
     // Detect remote server address so server-synced fields start fail-closed until handshake.
     if !sl[0u64].handshake_sent && sl[0u64].server_protocol.is_none() {
@@ -371,8 +748,12 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net
         if remote && !sl[0u64].is_remote_session {
             sl[0u64].is_remote_session = true
             reinit_client_synced_values(mut sl[0u64].active_cfg)
-            if ec_cache_load() is .Some(snap) {
-                ec_cache_put_local(mut sl[0u64].ec_cache, snap)
+            if ec_cache_load_full() is .Some(dec) {
+                let DecodedEcUpdate { snap, blobs } = move dec
+                let s_mut: EnderChestSnapshot = snap
+                client_intern_ec_blobs(mut s_mut, blobs.view_of(), true)
+                ec_cache_put_local(mut sl[0u64].ec_cache, s_mut)
+                sl[0u64].cached_ec_blobs = move blobs
             }
         } else if !remote && sl[0u64].is_remote_session {
             sl[0u64].is_remote_session = false
@@ -393,22 +774,30 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net
         }
     }
 
-    // Clear slot tooltip lock whenever no container screen is open.
-    if sl[0u64].slot_lock.locked {
+    // Client-side Ender Chest screen detector (fallback cache on close).
+    hk_poll_ender_chest_screen(mut sl[0u64])
+
+    // Clear slot tooltip lock whenever no container screen is open or lock key is released.
+    if sl[0u64].slot_lock.locked || sl[0u64].host_lock_active {
         let container_open: bool = is_truthy_flag(marrow.Core.cfg_get_str("ui.mc_container_screen", "false"))
         if !container_open || !sl[0u64].keys.lock_down {
-            slot_lock_reset(mut sl[0u64].slot_lock)
+            hk_unlock_slot(mut sl[0u64])
         }
     }
 
     marrow.state_release<StateAnchor>(move lease)
 }
 
-/// Client input hook: updates preview keys and handles keybind capture + two-step Escape in `ConfigScreen`.
+/// Client input hook: updates preview keys, releases tooltip lock immediately on key-up,
+/// and handles keybind capture + two-step Escape in `ConfigScreen`.
 pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save } {
     let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
     hk_refresh_keys(mut sl[0u64])
+
+    if (sl[0u64].slot_lock.locked || sl[0u64].host_lock_active) && !sl[0u64].keys.lock_down {
+        hk_unlock_slot(mut sl[0u64])
+    }
 
     let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
     let esc_edge: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) || (esc_down && !sl[0u64].prev_esc_down)
@@ -457,37 +846,420 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
     marrow.Core.cancel_event()
 }
 
-/// 2D HUD/UI pass: renders the native `ConfigScreen` when open.
-/// Live vanilla-tooltip preview rendering is gated on `GAP-SBT-1`, `GAP-SBT-2`, and `GAP-SBT-3`.
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+/// Screen mouse hook (`HOOK_SCREEN_MOUSE`): allows scrolling through ALL items in an enhanced
+/// bundle preview (`VANILLA_PLUS` or `SHULKERBOXTOOLTIP`), bypassing vanilla's 12-item cap
+/// and walking the sorted compact-preview order in `COMPACT` mode.
+pub fn on_screen_mouse() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.WorldRead, marrow.MenuWrite } {
+    let .Some(ev) = marrow.Input.screen_mouse_event() else { return }
+    if ev.kind != marrow.SCREEN_MOUSE_SCROLL_PRE
+        || (ev.flags & marrow.SCREEN_MOUSE_FLAG_CONSUMED) != 0u8
+        || !std.f64.is_finite(ev.dy)
+        || ev.dy == 0.0f64
+    {
+        return
+    }
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let cfg: Config = sl[0u64].active_cfg
+    if sl[0u64].config_screen.open || !cfg.preview.enable || cfg.preview.theme_bundle == .Vanilla {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    hk_refresh_keys(mut sl[0u64])
+    if !cfg.preview.always_on && !sl[0u64].keys.preview_down {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    let .Some(msi) = marrow.Ui.menu_screen_info() else {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    if (msi.flags & marrow.MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32 || msi.hovered_slot < 0i32 {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    let slot_u32: u32 = msi.hovered_slot.to_u32()
+    if slot_u32.to_u64() >= sl[0u64].menu_scratch.len() {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    let slot_cnt: u32 = marrow.Ui.menu_slots(mut sl[0u64].menu_scratch.view_of_mut())
+    if slot_u32 >= slot_cnt {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    let sh: marrow.StackHandle = sl[0u64].menu_scratch[slot_u32.to_u64()]
+    if marrow.stack_handle_is_empty(sh) {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    let item_hash: u64 = sh.key.bits
+    let is_bundle: bool = if provider_lookup_hash(sl[0u64].providers, item_hash) is .Some(sp) {
+        sp.kind == .Bundle
+    } else {
+        false
+    }
+    if !is_bundle {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    // Call `menu_item_meta` so the host refreshes `noteBundleSelection` for this slot.
+    let meta_id: u32 = marrow.Ui.menu_item_meta(slot_u32)
+    let eff_meta: u32 = if meta_id != META_ID_EMPTY { meta_id } else { msi.hovered_meta_id }
+    let items: Vec<PreviewItem> = Vec.with_capacity<PreviewItem>(64u64)
+    let meta: PreviewStackMeta = hk_load_stack_preview(mut sl[0u64], item_hash, eff_meta, false, mut items)
+    let non_empty: u32 = count_non_empty_items(items.view_of())
+    let .Some(rp) = resolve_provider(sl[0u64].providers, cfg, meta, non_empty) else {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    if !is_preview_active(cfg, rp, sl[0u64].keys) || meta.bundle_size == 0u32 {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    let ptype: PreviewType = compute_preview_type(cfg, sl[0u64].keys, rp.full_preview_available)
+    let merged_n: u64 = if ptype == .Compact {
+        merge_inventory_into(
+            items.view_of(),
+            rp.inv_max_size,
+            cfg.preview.compact_preview_nbt_behavior,
+            cfg.preview.compact_preview_order,
+            mut sl[0u64].merge_scratch.view_of_mut(),
+        )
+    } else {
+        0u64
+    }
+    let abs_dy: f64 = if ev.dy < 0.0f64 { 0.0f64 - ev.dy } else { ev.dy }
+    let raw_steps: u32 = if abs_dy < 1.0f64 { 1u32 } else if abs_dy > 64.0f64 { 64u32 } else { std.f64.floor(abs_dy).to_u32() }
+    let step_dir: f64 = if ev.dy > 0.0f64 { 1.0f64 } else { -1.0f64 }
+    let cur_sel: i32 = meta.bundle_selected_index
+    let step_i: u32 = 0u32
+    let mview: [MergedStack] = sl[0u64].merge_scratch.view_of()[0u64..merged_n]
+    while step_i < raw_steps {
+        cur_sel = next_bundle_scroll_selection(mview, ptype, step_dir, cur_sel, meta.bundle_size)
+        step_i += 1u32
+    }
+    if cur_sel >= 0i32 && cur_sel < meta.bundle_size.to_i32() {
+        if marrow.MenuWrite.menu_select_bundle_item(msi.container_id, slot_u32, cur_sel) {
+            marrow.Core.cancel_event()
+        }
+    }
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// Synchronous vanilla item tooltip hook (`HOOK_ITEM_TOOLTIP`, bit 50).
+/// Suppresses redundant vanilla container/loot/lore/bundle-image sections, appends
+/// styled summary and key-hint lines, updates `SlotTooltipLock`, reserves an embedded
+/// `ClientTooltipComponent` spacer (or `(0, 0)` tracker for `OUTSIDE*`), and stages
+/// `FramePreview` for same-frame post-GUI rendering in `on_hud_2d`.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Net, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES || ctx.item_hash == 0u64 {
+        return
+    }
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if sl[0u64].config_screen.open {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+
+    hk_refresh_keys(mut sl[0u64])
+    let from_slot: bool = (ctx.flags & marrow.TOOLTIP_FLAG_FROM_SLOT_WIDGET) != 0u32
+    let kb_focus: bool = (ctx.flags & marrow.TOOLTIP_FLAG_KEYBOARD_FOCUS) != 0u32
+    let host_locked: bool = (ctx.flags & marrow.TOOLTIP_FLAG_LOCKED) != 0u32
+    let hide_tip: bool = (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32
+    sl[0u64].keys.lock_hints_enabled = from_slot
+
+    // If the host auto-cleared our lock (e.g. Screen.init/removed), keep local state in sync.
+    if sl[0u64].slot_lock.locked
+        && from_slot
+        && ctx.container_id >= 0i32
+        && ctx.slot_index >= 0i32
+        && !host_locked
+        && !slot_lock_is_owned_by(sl[0u64].slot_lock, ctx.container_id, ctx.slot_index.to_u32())
+        && !sl[0u64].keys.lock_down
+    {
+        hk_unlock_slot(mut sl[0u64])
+    }
+
+    let cfg: Config = sl[0u64].active_cfg
+    let is_explicit: bool = provider_lookup_hash(sl[0u64].providers, ctx.item_hash).is_some()
+    let has_meta: bool = ctx.meta_id != META_ID_EMPTY && ctx.meta_id != META_ID_INVALID
+
+    // Zero-upcall fast path for ordinary unpatched non-container items.
+    if !is_explicit && !has_meta {
+        if host_locked {
+            hk_unlock_slot(mut sl[0u64])
+        }
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+
+    let items: Vec<PreviewItem> = Vec.with_capacity<PreviewItem>(32u64)
+    let meta: PreviewStackMeta = hk_load_stack_preview(mut sl[0u64], ctx.item_hash, ctx.meta_id, hide_tip, mut items)
+
+    let has_container: bool = (meta.flags & META_FLAG_HAS_CONTAINER) != 0u32
+    let has_loot: bool = (meta.flags & META_FLAG_HAS_LOOT_TABLE) != 0u32
+    let suppress: u32 = 0u32
+    if has_container && should_suppress_vanilla_container_tooltip(cfg) {
+        suppress = suppress | marrow.TOOLTIP_SUPPRESS_CONTAINER
+    }
+    if should_suppress_shulker_lore(sl[0u64].providers, cfg, ctx.item_hash) {
+        suppress = suppress | marrow.TOOLTIP_SUPPRESS_LORE
+    }
+
+    let non_empty: u32 = count_non_empty_items(items.view_of())
+    let .Some(rp) = resolve_provider(sl[0u64].providers, cfg, meta, non_empty) else {
+        if suppress != 0u32 {
+            let _: bool = marrow.Ui.tooltip_suppress(suppress)
+        }
+        if host_locked {
+            hk_unlock_slot(mut sl[0u64])
+        }
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+
+    if should_suppress_vanilla_container_loot(cfg, rp.spec, has_loot) {
+        suppress = suppress | marrow.TOOLTIP_SUPPRESS_CONTAINER_LOOT
+    }
+
+    // Trigger passive Ender Chest sync request on first hover of a stack.
+    let now_ms: u64 = hk_now_ms()
+    let _: bool = client_on_hover_stack(mut sl[0u64], ctx.item_hash, ctx.meta_id, rp.spec.kind, now_ms)
+
+    let preview_active: bool = is_preview_active(cfg, rp, sl[0u64].keys)
+
+    // Update SlotTooltipLock when originating from a container SlotWidget.
+    if from_slot && ctx.container_id >= 0i32 && ctx.slot_index >= 0i32 {
+        let was_locked: bool = sl[0u64].slot_lock.locked
+        let prev_cid: i32 = sl[0u64].slot_lock.container_id
+        let prev_sidx: u32 = sl[0u64].slot_lock.slot_index
+        let srect: IntRect = IntRect { x: ctx.slot_x, y: ctx.slot_y, w: ctx.slot_w, h: ctx.slot_h }
+        let allow: bool = slot_lock_update(
+            mut sl[0u64].slot_lock,
+            sl[0u64].keys.lock_down,
+            ctx.container_id,
+            ctx.slot_index.to_u32(),
+            ctx.item_hash,
+            ctx.meta_id,
+            preview_active,
+            ctx.mouse_x,
+            ctx.mouse_y,
+            kb_focus,
+            srect,
+        )
+        let now_locked: bool = sl[0u64].slot_lock.locked
+        if now_locked && (!was_locked || !sl[0u64].host_lock_active || prev_cid != sl[0u64].slot_lock.container_id || prev_sidx != sl[0u64].slot_lock.slot_index) {
+            let ax: i32 = if sl[0u64].slot_lock.is_keyboard_lock { ctx.slot_x } else { sl[0u64].slot_lock.mouse_lock_x }
+            let ay: i32 = if sl[0u64].slot_lock.is_keyboard_lock { ctx.slot_y } else { sl[0u64].slot_lock.mouse_lock_y }
+            sl[0u64].host_lock_active = marrow.Ui.tooltip_lock_slot(
+                sl[0u64].slot_lock.container_id,
+                sl[0u64].slot_lock.slot_index.to_i32(),
+                ax,
+                ay,
+                sl[0u64].slot_lock.is_keyboard_lock,
+            )
+        } else if !now_locked && (was_locked || sl[0u64].host_lock_active || host_locked) {
+            let _: bool = marrow.Ui.tooltip_lock_slot(0i32, -1i32, 0i32, 0i32, false)
+            sl[0u64].host_lock_active = false
+        }
+        if !allow {
+            let _: bool = marrow.Ui.tooltip_suppress(marrow.TOOLTIP_SUPPRESS_ALL)
+            marrow.state_release<StateAnchor>(move lease)
+            return
+        }
+    }
+
+    if preview_active && should_replace_vanilla_tooltip_image(cfg, rp, sl[0u64].keys) {
+        suppress = suppress | marrow.TOOLTIP_SUPPRESS_IMAGE
+    }
+    if suppress != 0u32 {
+        let _: bool = marrow.Ui.tooltip_suppress(suppress)
+    }
+
+    // Append styled summary and key-hint lines.
+    let lines: Vec<TooltipLine> = build_tooltip_lines(cfg, rp, meta, non_empty, sl[0u64].keys)
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let (txt, rgba): (str, u32) = tooltip_line_to_host_text(lines[li])
+        let _: bool = marrow.Ui.tooltip_add_line(txt, rgba, 0u8)
+        li += 1u64
+    }
+
+    // Reserve embedded spacer (INSIDE) or zero-size tracker (OUTSIDE*) and stage FramePreview.
+    if preview_active {
+        let ptype: PreviewType = compute_preview_type(cfg, sl[0u64].keys, rp.full_preview_available)
+        let merged_n: u64 = merge_inventory_into(
+            items.view_of(),
+            rp.inv_max_size,
+            cfg.preview.compact_preview_nbt_behavior,
+            cfg.preview.compact_preview_order,
+            mut sl[0u64].merge_scratch.view_of_mut(),
+        )
+        if merged_n > 0u64 {
+            let last_slot: i32 = find_last_non_empty_slot(items.view_of(), rp.inv_max_size)
+            let metrics: PreviewMetrics = compute_preview_metrics(
+                rp.theme,
+                ptype,
+                merged_n.to_u32(),
+                rp.inv_max_size,
+                last_slot,
+                rp.full_row_size,
+                rp.compact_row_size,
+            )
+            let (rw, rh): (u32, u32) = tooltip_reserved_size(metrics, cfg.preview.position)
+            let max_d: u32 = marrow.TOOLTIP_MAX_COMP_DIM.to_u32()
+            let cw: u16 = (if rw > max_d { max_d } else { rw }).to_u16()
+            let ch: u16 = (if rh > max_d { max_d } else { rh }).to_u16()
+            let tag: u32 = marrow.tooltip_reserve_image(cw, ch)
+            if tag != 0u32 {
+                sl[0u64].frame_preview.active = true
+                sl[0u64].frame_preview.slot_tag = tag
+                sl[0u64].frame_preview.meta = move meta
+                sl[0u64].frame_preview.items = move items
+                sl[0u64].frame_preview.keys = sl[0u64].keys
+                sl[0u64].frame_preview.is_locked = sl[0u64].slot_lock.locked
+            }
+        }
+    }
+
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// 2D HUD/UI pass: renders the native `ConfigScreen` when open, or draws the staged
+/// same-frame container preview (plus selected-item tooltip and locked-preview inner
+/// item tooltip with bounded nested container preview) over open container screens.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Save } {
     let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
 
     hk_try_flush_pending_open(mut sl[0u64], false)
 
     if sl[0u64].config_screen.open {
+        sl[0u64].frame_preview.active = false
         let act: ConfigScreenAction = config_screen_render(mut sl[0u64].config_screen)
         hk_apply_config_action(mut sl[0u64], act)
         marrow.state_release<StateAnchor>(move lease)
         return
     }
 
-    // Never draw tooltip overlays while F1 HUD is hidden, on PauseScreen, or outside a container screen.
-    let hud_hidden: bool = is_truthy_flag(marrow.Core.cfg_get_str("hud.hidden", "false"))
+    // Never draw tooltip overlays on PauseScreen, ChatScreen, or outside a container screen.
+    // (Open container screens still render tooltips when F1 HUD hiding is active.)
     let paused: bool = is_truthy_flag(marrow.Core.cfg_get_str("ui.mc_pause_screen", "false"))
     let container_open: bool = is_truthy_flag(marrow.Core.cfg_get_str("ui.mc_container_screen", "false"))
-    if hud_hidden || paused || !container_open {
-        if sl[0u64].slot_lock.locked {
-            slot_lock_reset(mut sl[0u64].slot_lock)
+    if paused || !container_open {
+        sl[0u64].frame_preview.active = false
+        if sl[0u64].slot_lock.locked || sl[0u64].host_lock_active {
+            hk_unlock_slot(mut sl[0u64])
         }
         marrow.state_release<StateAnchor>(move lease)
         return
     }
 
     hk_refresh_keys(mut sl[0u64])
-    // Awaiting GAP-SBT-1 (item_container_*), GAP-SBT-2 (menu_hovered_slot), and
-    // GAP-SBT-3 (HOOK_ITEM_TOOLTIP / tooltip_placed_rect / item_tooltip_lines) to invoke
-    // `render_preview_for_stack` against the live hovered vanilla slot.
+    if (sl[0u64].slot_lock.locked || sl[0u64].host_lock_active) && !sl[0u64].keys.lock_down {
+        hk_unlock_slot(mut sl[0u64])
+    }
+
+    if !sl[0u64].frame_preview.active {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+
+    // Consume staged frame preview so it can never linger as a ghost on the next frame.
+    let fp: FramePreview = std.mem.replace<FramePreview>(mut sl[0u64].frame_preview, FramePreview.empty())
+    let .Some(tp) = marrow.Ui.tooltip_placed_rect(fp.slot_tag) else {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+
+    let (vw_f, vh_f): (f32, f32) = marrow.Ui.viewport()
+    let sw: i32 = std.f32.floor(vw_f).to_i32()
+    let sh: i32 = std.f32.floor(vh_f).to_i32()
+    if sw <= 0i32 || sh <= 0i32 {
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
+    let (mx_f, my_f): (f32, f32) = marrow.Input.mouse_pos()
+    let mx: i32 = std.f32.floor(mx_f).to_i32()
+    let my: i32 = std.f32.floor(my_f).to_i32()
+
+    // Center the preview vertically inside the `+ 4` px reserved INSIDE spacer.
+    let img_y: i32 = if sl[0u64].active_cfg.preview.position == .Inside { tp.image_y + 2i32 } else { tp.image_y }
+
+    let saved_keys: PreviewKeyState = sl[0u64].keys
+    sl[0u64].keys = fp.keys
+    let dr: PreviewDrawResult = render_preview_for_stack(
+        mut sl[0u64],
+        fp.meta,
+        fp.items.view_of(),
+        tp.image_x,
+        img_y,
+        tp.tooltip_x,
+        tp.tooltip_y,
+        tp.tooltip_w,
+        tp.tooltip_h,
+        mx,
+        my,
+        sw,
+        sh,
+        0u32,
+    )
+
+    if dr.drawn {
+        // Bundle (or overridden) selected-item styled hover-name tooltip.
+        if !preview_item_is_empty(dr.selected_item) {
+            let sel_lines: Vec<TooltipLine> = query_item_tooltip_lines(dr.selected_item.item_hash, dr.selected_item.meta_id)
+            if sel_lines.len() > 0u64 {
+                let sel_pl: PreviewPlacement = dr.placement
+                if !sel_pl.placed_on_side && sel_pl.resolved_position == .OutsideTop {
+                    sel_pl.tooltip_top_x = dr.origin_x
+                    sel_pl.tooltip_top_y = dr.origin_y
+                } else if !sel_pl.placed_on_side && tp.tooltip_w > 0i32 {
+                    sel_pl.tooltip_top_x = tp.tooltip_x
+                    sel_pl.tooltip_top_y = tp.tooltip_y
+                    sel_pl.viewport_w = tp.tooltip_w
+                }
+                draw_selected_item_tooltip(sel_lines[0u64].body, sel_lines[0u64].body_rgba, sel_pl, sw, sh)
+            }
+        }
+        // Locked-preview inner-item tooltip (plus bounded nested preview for container-in-container).
+        if !preview_item_is_empty(dr.hovered_item) && (dr.hovered_item.flags & ITEM_PREVIEW_FLAG_HIDE_TOOLTIP) == 0u16 {
+            let in_lines: Vec<TooltipLine> = query_item_tooltip_lines(dr.hovered_item.item_hash, dr.hovered_item.meta_id)
+            let inner_r: IntRect = draw_inner_item_tooltip(in_lines.view_of(), mx, my, sw, sh)
+            let is_nested_container: bool = (dr.hovered_item.flags & (ITEM_PREVIEW_FLAG_HAS_CONTAINER | ITEM_PREVIEW_FLAG_HAS_BUNDLE)) != 0u16
+            if is_nested_container && inner_r.w > 0i32 && 1u32 < MAX_NESTED_DEPTH {
+                let n_items: Vec<PreviewItem> = Vec.with_capacity<PreviewItem>(32u64)
+                let n_meta: PreviewStackMeta = hk_load_stack_preview(
+                    mut sl[0u64],
+                    dr.hovered_item.item_hash,
+                    dr.hovered_item.meta_id,
+                    false,
+                    mut n_items,
+                )
+                let _: PreviewDrawResult = render_preview_for_stack(
+                    mut sl[0u64],
+                    n_meta,
+                    n_items.view_of(),
+                    inner_r.x,
+                    inner_r.y,
+                    inner_r.x,
+                    inner_r.y,
+                    inner_r.w,
+                    inner_r.h,
+                    -1000i32,
+                    -1000i32,
+                    sw,
+                    sh,
+                    1u32,
+                )
+            }
+        }
+    }
+    sl[0u64].keys = saved_keys
+
     marrow.state_release<StateAnchor>(move lease)
 }
 
@@ -517,9 +1289,9 @@ pub fn on_player_leave() needs { marrow.Core } {
     }
 }
 
-/// Server tick: runs debounced `ACTIVE` / dimension-change sync checks for tracked clients.
-/// Reading `PlayerEnderChestContainer` slots awaits `GAP-SBT-4`; no empty snapshot is ever fabricated.
-pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
+/// Server tick: runs O(1) revision-gated, 1000 ms debounced `ACTIVE` and dimension-change
+/// Ender Chest sync checks for tracked clients. Sends strictly to each owning `player_id`.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     if marrow.state_try_claim<StateAnchor>() is .Ready { lease } {
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
         let srv_cfg: ServerConfig = sl[0u64].saved_cfg.server
@@ -528,9 +1300,13 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
             let i: u64 = 0u64
             while i < sl[0u64].server_sync.clients.len() {
                 let pid: u32 = sl[0u64].server_sync.clients[i].player_id
+                let rev: u64 = marrow.WorldRead.player_ender_chest_revision(pid)
                 let dim: i32 = marrow.WorldRead.player_dim(pid)
-                // Awaiting GAP-SBT-4 (`WorldRead.player_ender_chest_revision` / `player_ender_chest_slots`).
-                let _due: bool = server_poll_client_sync(mut sl[0u64].server_sync, srv_cfg, i, 0u64, dim, now_ms)
+                if server_poll_client_sync(mut sl[0u64].server_sync, srv_cfg, i, rev, dim, now_ms) {
+                    if server_read_ender_chest(pid) is .Some(snap) {
+                        let _: bool = server_send_ec_update_live(pid, snap)
+                    }
+                }
                 i += 1u64
             }
         }
@@ -558,6 +1334,7 @@ pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
             continue
         }
         let dim: i32 = if sender_id != 0u32 { marrow.WorldRead.player_dim(sender_id) } else { 0i32 }
+        let rev: u64 = if sender_id != 0u32 { marrow.WorldRead.player_ender_chest_revision(sender_id) } else { 0u64 }
         let dec: HandshakeDecision = server_handle_handshake(
             mut sl[0u64].server_sync,
             srv_cfg,
@@ -565,13 +1342,17 @@ pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
             hs_buf[0u64..C2S_HANDSHAKE_BYTES],
             now_ms,
             dim,
-            0u64,
+            rev,
         )
         match dec {
-            .Accept { send_initial_ec: _send_ec } => {
+            .Accept { send_initial_ec } => {
                 let resp: [u8; 16] = encode_s2c_handshake(ProtocolVersion.current(), srv_cfg)
                 let _: bool = marrow.Net.send_player(sender_id, ch_resp, resp)
-                // Initial `S2CEnderChestUpdate` awaits GAP-SBT-4 (`WorldRead.player_ender_chest_slots`).
+                if send_initial_ec {
+                    if server_read_ender_chest(sender_id) is .Some(snap) {
+                        let _: bool = server_send_ec_update_live(sender_id, snap)
+                    }
+                }
             },
             .Incompatible { got_major } => {
                 marrow.Core.log(
@@ -592,21 +1373,25 @@ pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead } {
         if plen.to_u64() != C2S_EC_REQ_BYTES {
             continue
         }
-        let _allowed: bool = server_handle_ec_request(
+        if server_handle_ec_request(
             mut sl[0u64].server_sync,
             srv_cfg,
             sender_id,
             req_buf[0u64..C2S_EC_REQ_BYTES],
             now_ms,
-        )
-        // Dispatching `server_send_ec_update(sender_id, snap)` awaits GAP-SBT-4.
+        ) {
+            if server_read_ender_chest(sender_id) is .Some(snap) {
+                let _: bool = server_send_ec_update_live(sender_id, snap)
+            }
+        }
     }
 
     marrow.state_release<StateAnchor>(move lease)
 }
 
-/// Client inbound network hook: validates and applies `S2CHandshakeResponse` and `S2CEnderChestUpdate`.
-pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Save } {
+/// Client inbound network hook: validates and applies `S2CHandshakeResponse` and
+/// `S2CEnderChestUpdate` (interning any attached canonical `MCP1` component blobs).
+pub fn on_net_s2c() needs { marrow.Core, marrow.Ui, marrow.Net, marrow.Save } {
     let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
 
@@ -635,20 +1420,25 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Save } {
     }
 
     let ch_ec: u64 = marrow.channel_hash(CH_S2C_EC_UPDATE)
-    let ec_buf: [u8; 764] = [0u8; 764]
     count = 0u32
     while count < MAX_PACKETS_PER_DRAIN {
-        let .Some((_sender, plen)) = marrow.Net.recv(ch_ec, mut ec_buf) else { break }
+        let .Some((_sender, plen)) = marrow.Net.recv(ch_ec, mut sl[0u64].ec_recv_scratch.view_of_mut()) else { break }
         count += 1u32
         if !is_server_integration_active(sl[0u64].active_cfg) {
             continue
         }
-        if plen.to_u64() < S2C_EC_HEADER_BYTES || plen.to_u64() > S2C_EC_MAX_BYTES {
+        let pn: u64 = plen.to_u64()
+        if pn < S2C_EC_HEADER_BYTES || pn > S2C_EC_MCP1_MAX_BYTES {
             continue
         }
-        if decode_s2c_ec_update(ec_buf[0u64..plen.to_u64()]) is .Some(snap) {
-            ec_cache_apply_synced(mut sl[0u64].ec_cache, snap)
-            let _: bool = ec_cache_save(snap)
+        if decode_s2c_ec_update_full(sl[0u64].ec_recv_scratch.view_of()[0u64..pn]) is .Some(dec) {
+            let DecodedEcUpdate { snap, blobs } = move dec
+            let s_mut: EnderChestSnapshot = snap
+            client_intern_ec_blobs(mut s_mut, blobs.view_of(), sl[0u64].is_remote_session)
+            ec_cache_apply_synced(mut sl[0u64].ec_cache, s_mut)
+            let _: bool = ec_cache_save_with_blobs(s_mut, blobs.view_of())
+            sl[0u64].cached_ec_blobs = move blobs
+            sl[0u64].pending_ec_intern = false
         }
     }
 

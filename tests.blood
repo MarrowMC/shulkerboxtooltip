@@ -352,7 +352,7 @@ test "provider_resolution_loot_safety_modes_and_tooltip_lines" {
 
         cfg.tooltip.loot_table_info_type = .Advanced
         let ll_adv: Vec<TooltipLine> = build_tooltip_lines(cfg, rp_l, m_loot, 5u32, k_shift)
-        assert ll_adv.len() == 2u64 && ll_adv[0u64].body == "Loot Table: " && ll_adv[1u64].body == " minecraft:chests/end_city_treasure"
+        assert ll_adv.len() == 2u64 && ll_adv[0u64].body == "Loot Table: " && ll_adv[1u64].body == "minecraft:chests/end_city_treasure"
 
         // Ender Chest without server integration or cache shows `no_cache`.
         cfg.server.ender_chest_sync_type = .None
@@ -1020,7 +1020,7 @@ test "renderer_full_vanilla_inner_and_selected_tooltips_and_extra_hooks" {
             tooltip_line_plain("Diamond Sword", 0x55FF_FFFFu32),
             tooltip_line_plain("Sharpness V", RGBA_GRAY),
         ]
-        draw_inner_item_tooltip(lines, 1140i32, 470i32, 1146i32, 480i32)
+        let _ir: IntRect = draw_inner_item_tooltip(lines, 1140i32, 470i32, 1146i32, 480i32)
         let pl: PreviewPlacement = PreviewPlacement { x: 200i32, y: 200i32, viewport_w: 96i32, viewport_h: 24i32, tooltip_top_x: 200i32, tooltip_top_y: 180i32, resolved_position: .OutsideBottom, placed_on_side: false }
         draw_selected_item_tooltip("Emerald", RGBA_WHITE, pl, 1146i32, 480i32)
 
@@ -1089,6 +1089,345 @@ test "renderer_full_vanilla_inner_and_selected_tooltips_and_extra_hooks" {
         on_hud_2d()
         let after_chat: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
         assert after_chat > 0u64
+        on_shutdown()
+    }
+}
+
+test "nbt_preview_overrides_all_15_fields_and_bounds" {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let sub: u32 = doc.new_compound()
+    let _ = doc.put_byte(sub, "should_display", 1i8)
+    let _ = doc.put_int(sub, "inventory_max_size", 500i32)
+    let _ = doc.put_int(sub, "active_slot_count", 10i32)
+    let _ = doc.put_int(sub, "selected_slot", 3i32)
+    let _ = doc.put_int(sub, "max_row_size", 5i32)
+    let _ = doc.put_int(sub, "compact_max_row_size", 4i32)
+    let _ = doc.put_byte(sub, "full_preview_available", 0i8)
+    let _ = doc.put_byte(sub, "show_tooltip_hints", 1i8)
+    let _ = doc.put_string(sub, "tooltip_hint_lang_key", "custom.compact")
+    let _ = doc.put_string(sub, "full_tooltip_hint_lang_key", "custom.full")
+    let _ = doc.put_string(sub, "lock_tooltip_hint_lang_key", "custom.lock")
+    let _ = doc.put_string(sub, "texture", "mymod:gui/custom_box")
+    let _ = doc.put_byte(sub, "can_insert_items", 1i8)
+    let _ = doc.put_byte(sub, "can_extract_items", 0i8)
+    let wc: u32 = doc.new_compound()
+    let _ = doc.put_string(wc, "category", "shulkerboxtooltip:shulker_boxes")
+    let _ = doc.put_string(wc, "id", "magenta_shulker_box")
+    let _ = doc.put_child(sub, "window_color", wc)
+    let _ = doc.put_child(doc.root, "shulkerboxtooltip", sub)
+
+    let raw: Vec<u8> = nbt.encode_nbt(doc)
+    let .Some(ov) = parse_preview_overrides_nbt(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert ov.should_display == .Some(true)
+    assert ov.inventory_max_size == .Some(MAX_PREVIEW_SLOTS)
+    assert ov.active_slot_count == .Some(10u32)
+    assert ov.selected_slot == .Some(3i32)
+    assert ov.max_row_size == .Some(5i32)
+    assert ov.compact_max_row_size == .Some(4i32)
+    assert ov.full_preview_available == .Some(false)
+    assert ov.show_tooltip_hints == .Some(true)
+    assert ov.tooltip_hint_lang_key == "custom.compact"
+    assert ov.full_tooltip_hint_lang_key == "custom.full"
+    assert ov.lock_tooltip_hint_lang_key == "custom.lock"
+    assert ov.texture == "mymod:gui/custom_box"
+    assert ov.can_insert_items == .Some(true)
+    assert ov.can_extract_items == .Some(false)
+    assert ov.window_color == .Key { idx: COLOR_MAGENTA_SHULKER_BOX }
+
+    // Literal int RGB window_color and invalid NBT rejection.
+    let doc2: nbt.NbtDoc = nbt.NbtDoc.new()
+    let sub2: u32 = doc2.new_compound()
+    let _ = doc2.put_int(sub2, "window_color", 0x0011_2233i32)
+    let _ = doc2.put_child(doc2.root, "shulkerboxtooltip", sub2)
+    let raw2: Vec<u8> = nbt.encode_nbt(doc2)
+    let .Some(ov2) = parse_preview_overrides_nbt(raw2.view_of()) else {
+        assert false
+        return
+    }
+    assert ov2.window_color == .Rgb { rgb: 0x0011_2233u32 }
+    assert parse_preview_overrides_nbt([0x0Au8, 0x00u8, 0x00u8, 0xFFu8]) is .None
+    assert parse_preview_overrides_nbt([]) is .None
+}
+
+test "ec_mcp1_wire_and_sbec_v2_round_trip_and_rejection" {
+    let snap: EnderChestSnapshot = EnderChestSnapshot.empty()
+    snap.slots[2u64] = PreviewItem {
+        slot: 2u16
+        flags: ITEM_PREVIEW_FLAG_GLINT
+        count: 1i64
+        item_hash: id_hash("minecraft:diamond_sword")
+        meta_id: 99u32
+        damage: 12u32
+        max_damage: 1561u32
+    }
+    // Canonical 12-byte empty MCP1 header + extra sample bytes for codec framing test.
+    let blob_bytes: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    blob_bytes[0u64] = 0x4Du8
+    blob_bytes[1u64] = 0x43u8
+    blob_bytes[2u64] = 0x50u8
+    blob_bytes[3u64] = 0x31u8
+    blob_bytes[4u64] = 1u8
+    let blobs: Vec<EcMetaBlob> = Vec.new<EcMetaBlob>()
+    blobs.push(EcMetaBlob { slot: 2u16, bytes: move blob_bytes })
+
+    let pkt: Vec<u8> = encode_s2c_ec_update_with_meta(snap, blobs.view_of())
+    let .Some(dec) = decode_s2c_ec_update_full(pkt.view_of()) else {
+        assert false
+        return
+    }
+    assert dec.snap == snap && dec.blobs.len() == 1u64 && dec.blobs[0u64].slot == 2u16 && dec.blobs[0u64].bytes.len() == 16u64
+
+    // Reject truncated and blob-pointing-to-empty-slot.
+    assert decode_s2c_ec_update_full(pkt.view_of()[0u64..(pkt.len() - 1u64)]) is .None
+    let bad_pkt: Vec<u8> = pkt.slice(0u64, pkt.len())
+    // Slot field of first blob is at 8 + 28 + 4 = 40.
+    bad_pkt[40u64] = 5u8
+    assert decode_s2c_ec_update_full(bad_pkt.view_of()) is .None
+
+    // SBEC v2 round-trip and bit-flip checksum rejection.
+    let c2: Vec<u8> = encode_ec_cache_v2(snap, blobs.view_of())
+    let .Some(dc2) = decode_ec_cache_any(c2.view_of()) else {
+        assert false
+        return
+    }
+    assert dc2.snap.slots[2u64].meta_id == 0u32 && dc2.blobs.len() == 1u64
+    c2[c2.len() - 1u64] = c2[c2.len() - 1u64] ^ 0x80u8
+    assert decode_ec_cache_any(c2.view_of()) is .None
+
+    // Rich-text normalization converts `§#RRGGBB` -> `§x§R§R§G§G§B§B` and prepends style codes.
+    let norm: str = normalize_rich_text("§#12aB34Blade", marrow.TOOLTIP_STYLE_ITALIC)
+    assert norm == "§o§x§1§2§a§B§3§4Blade"
+    let (ht, hcol): (str, u32) = tooltip_line_to_host_text(tooltip_line_prefixed("Left Shift: ", RGBA_GOLD, "view contents", RGBA_WHITE))
+    assert ht == "§#ffaa00Left Shift: §#ffffffview contents" && hcol == RGBA_WHITE
+}
+
+test "live_item_tooltip_lock_inner_tooltip_ec_sync_and_bundle_scroll_on_simhost" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    let sb_h: u64 = id_hash("minecraft:cyan_shulker_box")
+    let sword_h: u64 = id_hash("minecraft:diamond_sword")
+    let cobble_h: u64 = id_hash("minecraft:cobblestone")
+    let bun_h: u64 = id_hash("minecraft:bundle")
+    let star_h: u64 = id_hash("minecraft:nether_star")
+
+    // Populate simulated shulker box container (meta_id = 100) with 20 stacks of cobble (1280 -> 1.2k) + 1 enchanted sword.
+    let sb_slots: Vec<marrow.ContainerSlot> = Vec.new<marrow.ContainerSlot>()
+    let si: u32 = 0u32
+    while si < 20u32 {
+        sb_slots.push(marrow.ContainerSlot { slot: si.to_u16(), flags: 0u16, count: 64u32, item_hash: cobble_h, meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32 })
+        si += 1u32
+    }
+    sb_slots.push(marrow.ContainerSlot { slot: 20u16, flags: marrow.CONTAINER_SLOT_FLAG_GLINT, count: 1u32, item_hash: sword_h, meta_id: 200u32, damage: 5u32, max_damage: 1561u32, pad0: 0u32 })
+    marrow.sim_set_item_container(
+        s,
+        100u32,
+        marrow.ItemContainerInfo { flags: marrow.CONTAINER_INFO_HAS_CONTAINER, slot_count: 27u32, non_empty_count: 21u32, selected_index: -1i32, loot_table_bytes: 0u32, custom_data_bytes: 0u32 },
+        sb_slots.view_of(),
+        "",
+    )
+
+    // Populate loot-table shulker box (meta_id = 101).
+    let empty_cs: [marrow.ContainerSlot; 0] = []
+    marrow.sim_set_item_container(
+        s,
+        101u32,
+        marrow.ItemContainerInfo { flags: marrow.CONTAINER_INFO_HAS_LOOT_TABLE, slot_count: 0u32, non_empty_count: 0u32, selected_index: -1i32, loot_table_bytes: 34u32, custom_data_bytes: 0u32 },
+        empty_cs,
+        "minecraft:chests/end_city_treasure",
+    )
+
+    // Populate 16-item bundle (meta_id = 102, selected = 12) for scrolling past 12-item cap.
+    let b_slots: Vec<marrow.ContainerSlot> = Vec.new<marrow.ContainerSlot>()
+    let bi: u32 = 0u32
+    while bi < 16u32 {
+        b_slots.push(marrow.ContainerSlot { slot: bi.to_u16(), flags: 0u16, count: 1u32, item_hash: 0x1000u64 + bi.to_u64(), meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32 })
+        bi += 1u32
+    }
+    marrow.sim_set_item_container(
+        s,
+        102u32,
+        marrow.ItemContainerInfo { flags: marrow.CONTAINER_INFO_HAS_BUNDLE, slot_count: 16u32, non_empty_count: 16u32, selected_index: 12i32, loot_table_bytes: 0u32, custom_data_bytes: 0u32 },
+        b_slots.view_of(),
+        "",
+    )
+
+    // Populate player 42's and player 99's server-side Ender Chests (verify strict isolation!).
+    let ec42: [marrow.ContainerSlot; 1] = [marrow.ContainerSlot { slot: 0u16, flags: 0u16, count: 3u32, item_hash: star_h, meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32 }]
+    let ec99: [marrow.ContainerSlot; 1] = [marrow.ContainerSlot { slot: 0u16, flags: 0u16, count: 64u32, item_hash: cobble_h, meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32 }]
+    let _r42: u64 = marrow.sim_set_player_ender_chest(s, 42u32, ec42)
+    let _r99: u64 = marrow.sim_set_player_ender_chest(s, 99u32, ec99)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = 640i32
+        st.viewport_h = 360i32
+        st.monotonic_ns = 2_000_000_000u64
+        st.config.insert("ui.mc_container_screen", "true")
+        let sw_lines: [marrow.SimTooltipHookLine; 2] = [
+            marrow.SimTooltipHookLine { text: "Excalibur", rgba: 0x55FF_FFFFu32, flags: marrow.TOOLTIP_STYLE_ITALIC },
+            marrow.SimTooltipHookLine { text: "Sharpness V", rgba: RGBA_GRAY, flags: 0u8 },
+        ]
+        marrow.sim_set_item_tooltip_lines(mut st, sword_h, 200u32, sw_lines)
+    })
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // 1. Server handshake from player 42 sends ONLY player 42's Ender Chest (nether_star x3), never player 99's.
+        let hs: [u8; 12] = encode_c2s_handshake(ProtocolVersion.current())
+        marrow.sim_push_packet(s, marrow.channel_hash(CH_C2S_HANDSHAKE), 42u32, hs)
+        on_net_c2s()
+        let got_ec_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| {
+            let ch: u64 = marrow.channel_hash(CH_S2C_EC_UPDATE)
+            let ok: bool = false
+            let i: u64 = 0u64
+            while i < st.sent.len() {
+                if st.sent[i].channel == ch {
+                    if decode_s2c_ec_update_full(st.sent[i].payload.view_of()) is .Some(d) {
+                        ok = d.snap.slots[0u64].item_hash == star_h && d.snap.slots[0u64].count == 3i64
+                    }
+                }
+                i += 1u64
+            }
+            ok
+        })
+        assert got_ec_ok
+
+        // Active mutation + 1000 ms debounce pushes updated EC on `on_server_tick`.
+        let ec42_b: [marrow.ContainerSlot; 1] = [marrow.ContainerSlot { slot: 0u16, flags: 0u16, count: 7u32, item_hash: star_h, meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32 }]
+        let _r42b: u64 = marrow.sim_set_player_ender_chest(s, 42u32, ec42_b)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.monotonic_ns = 3_500_000_000u64
+        })
+        on_server_tick()
+        let ec_pkts: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| {
+            let ch: u64 = marrow.channel_hash(CH_S2C_EC_UPDATE)
+            let c: u32 = 0u32
+            let i: u64 = 0u64
+            while i < st.sent.len() {
+                if st.sent[i].channel == ch { c += 1u32 }
+                i += 1u64
+            }
+            c
+        })
+        assert ec_pkts == 2u32
+
+        // 2. HOOK_ITEM_TOOLTIP with Shift + Ctrl locks slot, suppresses CONTAINER + IMAGE, reserves spacer, and draws inner tooltip.
+        marrow.sim_set_key(s, marrow.KEY_LEFT_SHIFT, true)
+        marrow.sim_set_key(s, marrow.KEY_LEFT_CONTROL, true)
+        let tctx: marrow.TooltipContext = marrow.TooltipContext {
+            item_hash: sb_h
+            meta_id: 100u32
+            count: 1u32
+            flags: marrow.TOOLTIP_FLAG_SHIFT | marrow.TOOLTIP_FLAG_CTRL | marrow.TOOLTIP_FLAG_FROM_SLOT_WIDGET
+            container_id: 0i32
+            slot_index: 9i32
+            slot_x: 240i32
+            slot_y: 180i32
+            slot_w: 16i32
+            slot_h: 16i32
+            mouse_x: 248i32
+            mouse_y: 188i32
+            kind: marrow.TOOLTIP_KIND_LINES
+            pad0: 0u8
+            pad1: 0u16
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(tctx))
+        })
+        on_item_tooltip()
+
+        let (sup, locked, tag): (u32, bool, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u32, bool, u32)>(s, |mut st: marrow.SimState| {
+            let tg: u32 = if st.tooltip.components.len() > 0u64 { st.tooltip.components[0u64].slot_tag } else { 0u32 }
+            (st.tooltip.suppress_mask, st.tooltip.lock.active, tg)
+        })
+        assert (sup & marrow.TOOLTIP_SUPPRESS_CONTAINER) != 0u32
+        assert (sup & marrow.TOOLTIP_SUPPRESS_IMAGE) != 0u32
+        assert locked && tag >= 1u32
+
+        // Place spacer and move pointer onto compact slot 1 (Excalibur sword) at (100 + 8 + 18 + 4, 100 + 2 + 8 + 4) = (130, 114).
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_placement(mut st, tag, marrow.TooltipPlacement {
+                tooltip_x: 100i32, tooltip_y: 80i32, tooltip_w: 120i32, tooltip_h: 60i32,
+                image_x: 100i32, image_y: 100i32, image_w: 50i32, image_h: 36i32,
+            })
+            st.pointer_x = 130.0f32
+            st.pointer_y = 114.0f32
+        })
+        on_hud_2d()
+        let (saw_12k, saw_excal): (bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool)>(s, |mut st: marrow.SimState| {
+            let a: bool = false
+            let b: bool = false
+            let i: u64 = 0u64
+            while i < st.glyphs.len() {
+                if st.glyphs[i].content == "1.2k" { a = true }
+                if st.glyphs[i].content.contains("Excalibur") { b = true }
+                i += 1u64
+            }
+            (a, b)
+        })
+        assert saw_12k && saw_excal
+
+        // Releasing Ctrl unlocks host slot lock immediately on `on_input`.
+        marrow.sim_set_key(s, marrow.KEY_LEFT_CONTROL, false)
+        on_input()
+        let still_locked: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| st.tooltip.lock.active)
+        assert !still_locked
+
+        // 3. Loot-table shulker box suppresses vanilla CONTAINER_LOOT and emits "???????" without reserving preview.
+        let lctx: marrow.TooltipContext = tctx
+        lctx.meta_id = 101u32
+        lctx.flags = marrow.TOOLTIP_FLAG_SHIFT | marrow.TOOLTIP_FLAG_FROM_SLOT_WIDGET
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(lctx))
+        })
+        on_item_tooltip()
+        let (lsup, lcomp, lq): (u32, u64, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u32, u64, bool)>(s, |mut st: marrow.SimState| {
+            let has_q: bool = st.tooltip.lines.len() == 1u64 && st.tooltip.lines[0u64].text == "???????"
+            (st.tooltip.suppress_mask, st.tooltip.components.len(), has_q)
+        })
+        assert (lsup & marrow.TOOLTIP_SUPPRESS_CONTAINER_LOOT) != 0u32
+        assert lcomp == 0u64 && lq
+
+        // 4. Bundle scroll past 12-item cap via `on_screen_mouse` in `VANILLA_PLUS` + Full mode.
+        marrow.Save.cfg_set("preview.theme_bundle", "VANILLA_PLUS")
+        on_config_reload()
+        marrow.sim_set_key(s, marrow.KEY_LEFT_ALT, true)
+        let mslots: [marrow.StackHandle; 1] = [marrow.StackHandle { key: resource.key_from_bits(bun_h), amount: 1i64, aux_val: 0u64 }]
+        let empty_data: [i32; 0] = []
+        marrow.sim_set_menu(s, 0u64, 5i32, 1i32, 1u32, mslots, marrow.stack_handle_empty(), empty_data)
+        let msi: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
+        msi.container_id = 5i32
+        msi.hovered_slot = 0i32
+        msi.hovered_meta_id = 102u32
+        let empty_sm: [marrow.MenuSlotMeta; 0] = []
+        marrow.sim_set_menu_screen_meta(s, msi, empty_sm)
+        marrow.sim_set_menu_item_meta(s, 0u32, 102u32)
+        marrow.sim_set_menu_bundle_size(s, 0u32, 16u32)
+        let sev: marrow.ScreenMouseEvent = marrow.screen_mouse_event_empty()
+        sev.kind = marrow.SCREEN_MOUSE_SCROLL_PRE
+        sev.dy = -2.0f64
+        marrow.sim_set_screen_mouse_event(s, .Some(sev))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.event_cancelled = false
+        })
+        on_screen_mouse()
+        let (sc_cancel, sc_sel): (bool, i32) = std.sync.Shared.with_mutex<marrow.SimState, (bool, i32)>(s, |mut st: marrow.SimState| {
+            let sel: i32 = -99i32
+            let i: u64 = 0u64
+            while i < st.menu_actions.len() {
+                if st.menu_actions[i].op == marrow.SIM_MENU_ACT_SELECT_BUNDLE_ITEM {
+                    sel = st.menu_actions[i].button
+                }
+                i += 1u64
+            }
+            (st.event_cancelled, sel)
+        })
+        assert sc_cancel && sc_sel == 14i32
+
         on_shutdown()
     }
 }

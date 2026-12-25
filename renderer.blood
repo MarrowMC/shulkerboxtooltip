@@ -12,7 +12,7 @@ pub const RGBA_SLOT_INACTIVE: u32 = 0x0000_0040u32
 /// Excessive (padding beyond `inv_size`) slot dim overlay (`0x70000000` ARGB -> `0x00000070` RGBA).
 pub const RGBA_SLOT_EXCESSIVE: u32 = 0x0000_0070u32
 
-/// Classic vanilla slot highlight veil (`0x80FFFFFF` ARGB -> `0xFFFFFF80` RGBA).
+/// Classic vanilla slot highlight veil.
 pub const RGBA_SLOT_HIGHLIGHT_VEIL: u32 = 0xFFFF_FF60u32
 
 /// Crisp outer highlight rim for hovered/selected preview slots.
@@ -43,6 +43,8 @@ pub struct PreviewDrawResult {
     pub origin_x: i32
     /// Actual top-left Y in GUI pixels where the window was drawn.
     pub origin_y: i32
+    /// Resolved placement used for drawing (including effective tooltip anchor).
+    pub placement: PreviewPlacement
     /// Hovered slot index inside the preview (`-1` when none).
     pub hovered_slot: i32
     /// Hovered item stack (empty when none).
@@ -58,6 +60,16 @@ pub fn preview_draw_result_empty() -> PreviewDrawResult {
         drawn: false
         origin_x: 0i32
         origin_y: 0i32
+        placement: PreviewPlacement {
+            x: 0i32
+            y: 0i32
+            viewport_w: 0i32
+            viewport_h: 0i32
+            tooltip_top_x: 0i32
+            tooltip_top_y: 0i32
+            resolved_position: .Inside
+            placed_on_side: false
+        }
         hovered_slot: -1i32
         hovered_item: preview_item_empty(0u16)
         selected_item: preview_item_empty(0u16)
@@ -137,6 +149,91 @@ pub fn draw_tooltip_plate(x: i32, y: i32, w: i32, h: i32) needs { marrow.Ui } {
     }
 }
 
+/// Normalizes a `Ui.item_tooltip_lines` UTF-8 string for `marrow.Ui.glyph_run` (`GLYPH_FLAG_RICH`):
+/// prepends primary `TOOLTIP_STYLE_*` formatting codes and rewrites `§#RRGGBB` hex spans
+/// into `§x§R§R§G§G§B§B` accepted by Marrow's `text.parse_legacy`.
+pub fn normalize_rich_text(raw: str, style_flags: u8) -> str {
+    let b: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    if (style_flags & marrow.TOOLTIP_STYLE_OBFUSCATED) != 0u8 { out.push_str("§k") }
+    if (style_flags & marrow.TOOLTIP_STYLE_BOLD) != 0u8 { out.push_str("§l") }
+    if (style_flags & marrow.TOOLTIP_STYLE_STRIKETHROUGH) != 0u8 { out.push_str("§m") }
+    if (style_flags & marrow.TOOLTIP_STYLE_UNDERLINE) != 0u8 { out.push_str("§n") }
+    if (style_flags & marrow.TOOLTIP_STYLE_ITALIC) != 0u8 { out.push_str("§o") }
+
+    let i: u64 = 0u64
+    while i < b.len() {
+        // Detect UTF-8 `§` (0xC2 0xA7) followed by `#` (0x23) and 6 hex digits.
+        if i + 9u64 <= b.len() && b[i] == 0xC2u8 && b[i + 1u64] == 0xA7u8 && b[i + 2u64] == 0x23u8 {
+            let all_hex: bool = true
+            let d: u64 = 0u64
+            while d < 6u64 {
+                if prim.hex_nibble(b[i + 3u64 + d]).is_none() {
+                    all_hex = false
+                    break
+                }
+                d += 1u64
+            }
+            if all_hex {
+                out.push_byte(0xC2u8)
+                out.push_byte(0xA7u8)
+                out.push_byte(120u8)
+                d = 0u64
+                while d < 6u64 {
+                    out.push_byte(0xC2u8)
+                    out.push_byte(0xA7u8)
+                    out.push_byte(b[i + 3u64 + d])
+                    d += 1u64
+                }
+                i += 9u64
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    out.to_str() ?? raw.clone()
+}
+
+/// Queries vanilla `Screen.getTooltipFromItem` lines for `(item_hash, meta_id)` via
+/// `marrow.Ui.item_tooltip_lines` and returns normalized rich `TooltipLine`s (line 0 is
+/// the styled hover name).
+pub fn query_item_tooltip_lines(item_hash: u64, meta_id: u32) -> Vec<TooltipLine> needs { marrow.Ui } {
+    let out: Vec<TooltipLine> = Vec.new<TooltipLine>()
+    if item_hash == 0u64 || meta_id == META_ID_INVALID {
+        return out
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let full: i64 = marrow.Ui.item_tooltip_lines(item_hash, meta_id, mut buf.view_of_mut())
+    if full < marrow.TOOLTIP_LINES_HDR_BYTES.to_i64() {
+        return out
+    }
+    if full.to_u64() > buf.len() && full.to_u64() <= marrow.TOOLTIP_MAX_QUERY_BYTES {
+        buf = Vec.filled<u8>(full.to_u64(), 0u8)
+        let got: i64 = marrow.Ui.item_tooltip_lines(item_hash, meta_id, mut buf.view_of_mut())
+        if got < marrow.TOOLTIP_LINES_HDR_BYTES.to_i64() {
+            return out
+        }
+    }
+    let bv: [u8] = buf.view_of()
+    let .Some((cnt, _flags)) = marrow.decode_tooltip_lines_header(bv) else {
+        return out
+    }
+    let off: u64 = marrow.TOOLTIP_LINES_HDR_BYTES
+    let i: u16 = 0u16
+    while i < cnt && i.to_u32() < marrow.TOOLTIP_MAX_QUERY_LINES {
+        let .Some((sp, next_off)) = marrow.decode_tooltip_line_at(bv, off) else { break }
+        let raw_s: str = std.text.from_utf8_slice(bv[sp.text_off..(sp.text_off + sp.text_len)]) ?? ""
+        let norm: str = normalize_rich_text(raw_s, sp.style_flags)
+        let def_rgba: u32 = if i == 0u16 { RGBA_WHITE } else { RGBA_GRAY }
+        let rgba: u32 = if sp.rgba != 0u32 { sp.rgba } else { def_rgba }
+        out.push(tooltip_line_plain(norm, rgba))
+        off = next_off
+        i += 1u16
+    }
+    out
+}
+
 @budget(max_heap_allocs: 0)
 priv fn rnd_find_full_slot(full_items: [PreviewItem], slot_idx: u32) -> PreviewItem {
     let i: u64 = 0u64
@@ -150,12 +247,12 @@ priv fn rnd_find_full_slot(full_items: [PreviewItem], slot_idx: u32) -> PreviewI
     preview_item_empty(slot_idx.to_u16())
 }
 
-priv fn rnd_draw_item(it: PreviewItem, ix: i32, iy: i32, slot_idx: u32, short_counts: bool) needs { marrow.Ui } {
+priv fn rnd_draw_item_icon(it: PreviewItem, ix: i32, iy: i32, slot_idx: u32, depth: u32) needs { marrow.Ui } {
     if preview_item_is_empty(it) {
         return
     }
     // Pass count = 1 so `Ui.item` draws the icon + durability bar without its own count badge,
-    // letting us draw exact upstream `abbreviateInteger` / exact-count labels cleanly.
+    // letting pass 2 draw exact upstream `abbreviateInteger` / exact-count labels above all icons.
     let view: marrow.ItemView = marrow.ItemView {
         id: ""
         nbt_hash: it.meta_id.to_u64()
@@ -168,19 +265,23 @@ priv fn rnd_draw_item(it: PreviewItem, ix: i32, iy: i32, slot_idx: u32, short_co
         key: pack_item_key(it.item_hash, it.meta_id)
         count_i64: 0i64
     }
-    let id: str = "sbt.slot.${slot_idx}"
+    let id: str = if depth == 0u32 { "sbt.slot.${slot_idx}" } else { "sbt.slot.d${depth}.${slot_idx}" }
     marrow.Ui.item(id, view, marrow.rect(ix.to_f32(), iy.to_f32(), 16.0f32, 16.0f32))
+}
 
-    if it.count != 1i64 {
-        let label: str = format_slot_count_label(it.count, short_counts)
-        if !label.is_empty() {
-            let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE
-            let tw: f32 = marrow.Ui.measure_text(label, 0u8, 1.0f32, flags)
-            let bx: f32 = std.f32.floor(ix.to_f32() + 17.0f32 - tw)
-            let by: f32 = (iy + 9i32).to_f32()
-            marrow.Ui.glyph_run("", label, bx, by, 0u8, 1.0f32, RGBA_WHITE, flags)
-        }
+priv fn rnd_draw_item_count(it: PreviewItem, ix: i32, iy: i32, short_counts: bool) needs { marrow.Ui } {
+    if preview_item_is_empty(it) || it.count == 1i64 {
+        return
     }
+    let label: str = format_slot_count_label(it.count, short_counts)
+    if label.is_empty() {
+        return
+    }
+    let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE
+    let tw: f32 = marrow.Ui.measure_text(label, 0u8, 1.0f32, flags)
+    let bx: f32 = std.f32.floor(ix.to_f32() + 17.0f32 - tw)
+    let by: f32 = (iy + 9i32).to_f32()
+    marrow.Ui.glyph_run("", label, bx, by, 0u8, 1.0f32, RGBA_WHITE, flags)
 }
 
 priv fn rnd_draw_mod_background(metrics: PreviewMetrics, x: i32, y: i32, window_rgb: u32) needs { marrow.Ui } {
@@ -243,8 +344,10 @@ priv fn rnd_draw_bundle_slot_frame(sx: i32, sy: i32, highlighted: bool) needs { 
     }
 }
 
-/// Renders a container preview window on `UiLayer.Tooltip` (caller may already be inside
-/// `on_hud_2d`). Enforces `depth < MAX_NESTED_DEPTH` to bound nested container recursion.
+/// Renders a container preview window on `UiLayer.Tooltip`.
+/// Draws icons and highlights in pass 1 and count labels in pass 2 so wide
+/// labels (such as `1.2k`) are never occluded by adjacent slot icons.
+/// Enforces `depth < MAX_NESTED_DEPTH` to bound nested container recursion.
 pub fn draw_preview_window(
     metrics: PreviewMetrics,
     placement: PreviewPlacement,
@@ -295,12 +398,21 @@ pub fn draw_preview_window(
                     if is_hi {
                         draw_solid_rect(sx, sy, 16i32, 16i32, RGBA_SLOT_HIGHLIGHT_VEIL)
                     }
-                    rnd_draw_item(it, sx, sy, s, false)
+                    rnd_draw_item_icon(it, sx, sy, s, depth)
                     if is_hi {
                         draw_frame_1px(sx - 1i32, sy - 1i32, 18i32, 18i32, RGBA_SLOT_HIGHLIGHT_RIM)
                     }
                     if mouse_slot == s.to_i32() && !preview_item_is_empty(it) {
                         hovered_item = it
+                    }
+                    s += 1u32
+                }
+                s = 0u32
+                while s < metrics.inv_size && s < active_slots {
+                    let it: PreviewItem = rnd_find_full_slot(full_items, s)
+                    if !preview_item_is_empty(it) && it.count != 1i64 {
+                        let (sx, sy): (i32, i32) = slot_origin(metrics, ox, oy, s)
+                        rnd_draw_item_count(it, sx, sy, false)
                     }
                     s += 1u32
                 }
@@ -315,12 +427,21 @@ pub fn draw_preview_window(
                     if is_hi {
                         draw_solid_rect(sx, sy, 16i32, 16i32, RGBA_SLOT_HIGHLIGHT_VEIL)
                     }
-                    rnd_draw_item(it, sx, sy, s, short_item_counts)
+                    rnd_draw_item_icon(it, sx, sy, s, depth)
                     if is_hi {
                         draw_frame_1px(sx - 1i32, sy - 1i32, 18i32, 18i32, RGBA_SLOT_HIGHLIGHT_RIM)
                     }
                     if mouse_slot == s.to_i32() && !preview_item_is_empty(it) {
                         hovered_item = it
+                    }
+                    i += 1u64
+                }
+                i = 0u64
+                while i < compact_items.len() && i < MAX_PREVIEW_SLOTS.to_u64() {
+                    let it: PreviewItem = compact_items[i].item
+                    if !preview_item_is_empty(it) && it.count != 1i64 {
+                        let (sx, sy): (i32, i32) = slot_origin(metrics, ox, oy, i.to_u32())
+                        rnd_draw_item_count(it, sx, sy, short_item_counts)
                     }
                     i += 1u64
                 }
@@ -339,9 +460,18 @@ pub fn draw_preview_window(
                     let it: PreviewItem = rnd_find_full_slot(full_items, s)
                     let is_hi: bool = hi_slot == s.to_i32()
                     rnd_draw_bundle_slot_frame(sx, sy, is_hi)
-                    rnd_draw_item(it, sx + 4i32, sy + 4i32, s, false)
+                    rnd_draw_item_icon(it, sx + 4i32, sy + 4i32, s, depth)
                     if mouse_slot == s.to_i32() && !preview_item_is_empty(it) {
                         hovered_item = it
+                    }
+                    s += 1u32
+                }
+                s = 0u32
+                while s.to_i32() <= max_s && s < metrics.inv_size {
+                    let it: PreviewItem = rnd_find_full_slot(full_items, s)
+                    if !preview_item_is_empty(it) && it.count != 1i64 {
+                        let (sx, sy): (i32, i32) = slot_origin(metrics, ox, oy, s)
+                        rnd_draw_item_count(it, sx + 4i32, sy + 4i32, false)
                     }
                     s += 1u32
                 }
@@ -354,9 +484,18 @@ pub fn draw_preview_window(
                     let it: PreviewItem = compact_items[i].item
                     let is_hi: bool = hi_slot == s.to_i32()
                     rnd_draw_bundle_slot_frame(sx, sy, is_hi)
-                    rnd_draw_item(it, sx + 4i32, sy + 4i32, s, short_item_counts)
+                    rnd_draw_item_icon(it, sx + 4i32, sy + 4i32, s, depth)
                     if mouse_slot == s.to_i32() && !preview_item_is_empty(it) {
                         hovered_item = it
+                    }
+                    i += 1u64
+                }
+                i = 0u64
+                while i < compact_items.len() && i < MAX_PREVIEW_SLOTS.to_u64() {
+                    let it: PreviewItem = compact_items[i].item
+                    if !preview_item_is_empty(it) && it.count != 1i64 {
+                        let (sx, sy): (i32, i32) = slot_origin(metrics, ox, oy, i.to_u32())
+                        rnd_draw_item_count(it, sx + 4i32, sy + 4i32, short_item_counts)
                     }
                     i += 1u64
                 }
@@ -370,26 +509,28 @@ pub fn draw_preview_window(
         drawn: true
         origin_x: ox
         origin_y: oy
+        placement
         hovered_slot: mouse_slot
         hovered_item
         selected_item
     }
 }
 
-/// Draws a clamped vanilla-style tooltip for an item hovered inside a locked preview window.
+/// Draws a clamped vanilla-style rich-text tooltip for an item hovered inside a locked
+/// preview window, returning its inner content `IntRect` (zeroed when `lines` is empty).
 pub fn draw_inner_item_tooltip(
     lines: [TooltipLine],
     mouse_x: i32,
     mouse_y: i32,
     screen_w: i32,
     screen_h: i32,
-) needs { marrow.Ui } {
+) -> IntRect needs { marrow.Ui } {
     if lines.len() == 0u64 {
-        return
+        return IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
     }
-    let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE
+    let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_RICH | marrow.GLYPH_FLAG_NO_NODE
     let lh_f: f32 = marrow.Ui.line_height(0u8, 1.0f32)
-    let lh: i32 = if lh_f >= 8.0f32 { std.f32.ceil(lh_f).to_i32() } else { 10i32 }
+    let lh: i32 = if lh_f >= 8.0f32 { std.f32.ceil(lh_f).to_i32() + 1i32 } else { 10i32 }
     let max_w: i32 = 0i32
     let i: u64 = 0u64
     while i < lines.len() {
@@ -401,7 +542,10 @@ pub fn draw_inner_item_tooltip(
         }
         i += 1u64
     }
-    let total_h: i32 = lines.len().to_i32() * lh + (if lines.len() > 1u64 { 2i32 } else { 0i32 })
+    if max_w <= 0i32 {
+        return IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+    }
+    let total_h: i32 = lines.len().to_i32() * lh + (if lines.len() > 1u64 { 2i32 } else { 0i32 }) - 1i32
     let (tx, ty): (i32, i32) = position_tooltip_clamped(mouse_x, mouse_y, max_w, total_h, screen_w, screen_h)
 
     marrow.Ui.push_layer(marrow.UiLayer.Tooltip)
@@ -424,10 +568,12 @@ pub fn draw_inner_item_tooltip(
         i += 1u64
     }
     marrow.Ui.pop_layer()
+    IntRect { x: tx, y: ty, w: max_w, h: total_h }
 }
 
 /// Draws the centered hover-name tooltip above the preview for a bundle's selected item
-/// (matches upstream `BasePreviewRenderer.drawSelectedItemTooltip`).
+/// (matches upstream `BasePreviewRenderer.drawSelectedItemTooltip`, keeping a crisp 2px
+/// gap clear of the main tooltip's 4px outer border).
 pub fn draw_selected_item_tooltip(
     name: str,
     name_rgba: u32,
@@ -438,14 +584,25 @@ pub fn draw_selected_item_tooltip(
     if name.is_empty() {
         return
     }
-    let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE
+    let flags: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_RICH | marrow.GLYPH_FLAG_NO_NODE
     let tw: i32 = std.f32.ceil(marrow.Ui.measure_text(name, 0u8, 1.0f32, flags)).to_i32()
+    if tw <= 0i32 {
+        return
+    }
     let lh_f: f32 = marrow.Ui.line_height(0u8, 1.0f32)
-    let lh: i32 = if lh_f >= 8.0f32 { std.f32.ceil(lh_f).to_i32() } else { 10i32 }
-    let center_x: i32 = placement.tooltip_top_x + placement.viewport_w / 2i32 - 12i32
-    let anchor_x: i32 = center_x - tw / 2i32
-    let anchor_y: i32 = placement.tooltip_top_y - 3i32
-    let (tx, ty): (i32, i32) = position_tooltip_clamped(anchor_x, anchor_y, tw, lh, screen_w, screen_h)
+    let lh: i32 = if lh_f >= 8.0f32 { std.f32.ceil(lh_f).to_i32() } else { 9i32 }
+    let raw_x: i32 = placement.tooltip_top_x + (placement.viewport_w - tw) / 2i32
+    let min_x: i32 = if screen_w >= tw + 8i32 { 4i32 } else { 0i32 }
+    let max_x: i32 = if screen_w > tw + 4i32 { screen_w - tw - 4i32 } else { 0i32 }
+    let tx: i32 = clamp_i32(raw_x, min_x, max_x)
+    let raw_y: i32 = placement.tooltip_top_y - lh - 10i32
+    let ty: i32 = if raw_y >= 4i32 {
+        raw_y
+    } else {
+        let below: i32 = placement.y + placement.viewport_h + 10i32
+        let max_y: i32 = if screen_h > lh + 4i32 { screen_h - lh - 4i32 } else { 0i32 }
+        clamp_i32(below, 4i32, max_y)
+    }
 
     marrow.Ui.push_layer(marrow.UiLayer.Tooltip)
     draw_tooltip_plate(tx, ty, tw, lh)

@@ -479,6 +479,13 @@ pub fn should_suppress_shulker_lore(reg: ProviderRegistry, cfg: Config, item_has
     cfg.tooltip.hide_shulker_box_lore && is_shulker_box_item(reg, item_hash)
 }
 
+/// Returns `true` when vanilla `SeededContainerLoot.addToTooltip` (`"???????"`) should be
+/// suppressed so `MOD` / `NONE` tooltip modes do not render a duplicate loot-table line.
+@budget(max_heap_allocs: 0)
+pub fn should_suppress_vanilla_container_loot(cfg: Config, spec: ProviderSpec, has_loot: bool) -> bool {
+    has_loot && spec.can_use_loot_tables && cfg.tooltip.tooltip_type != .Vanilla
+}
+
 /// Computes the active `PreviewType` (matches upstream `ShulkerBoxTooltipClient.getCurrentPreviewType`).
 @budget(max_heap_allocs: 0)
 pub fn compute_preview_type(cfg: Config, keys: PreviewKeyState, has_full_preview: bool) -> PreviewType {
@@ -596,8 +603,8 @@ pub fn resolve_provider(
 
     let base_hints: bool = match spec.kind {
         .ShulkerBox => true,
-        .BlockEntity => base_display || (spec.can_use_loot_tables && has_loot && has_container),
-        .GenericContainer => has_container,
+        .BlockEntity => base_display || (spec.can_use_loot_tables && has_loot),
+        .GenericContainer => has_container || (spec.can_use_loot_tables && has_loot),
         .Lectern => has_be_data,
         .EnderChest => true,
         .Bundle => true,
@@ -697,7 +704,7 @@ pub fn build_tooltip_lines(
                             } else {
                                 truncate_utf8(meta.loot_table_id, MAX_LOOT_TABLE_BYTES)
                             }
-                            out.push(tooltip_line_plain(" ${lt}", RGBA_GRAY))
+                            out.push(tooltip_line_plain(lt, RGBA_GRAY))
                         },
                     }
                 } else if ptype != .Full {
@@ -784,7 +791,7 @@ priv fn prv_push_be_lines(
                 } else {
                     truncate_utf8(meta.loot_table_id, MAX_LOOT_TABLE_BYTES)
                 }
-                out.push(tooltip_line_plain(" ${lt}", RGBA_GRAY))
+                out.push(tooltip_line_plain(lt, RGBA_GRAY))
             },
         }
     } else if ptype != .Full {
@@ -1157,4 +1164,126 @@ pub fn parse_preview_overrides_json(raw: [u8]) -> Option<PreviewOverrides> {
         p += 1u64
     }
     .None
+}
+// ---------------------------------------------------------------------------
+// Bounded, fail-closed NBT parser for `minecraft:custom_data.shulkerboxtooltip`
+// ---------------------------------------------------------------------------
+
+/// Maximum accepted raw `minecraft:custom_data` NBT payload size.
+pub const MAX_OVERRIDE_NBT_BYTES: u64 = 16_384u64
+
+priv fn prv_nbt_bool(doc: nbt.NbtDoc, comp: u32, name: str) -> Option<bool> {
+    let .Some(nd) = doc.get_field(comp, name) else { return .None }
+    if doc.tag_of(nd) != nbt.TAG_BYTE {
+        return .None
+    }
+    let .Some(v) = doc.as_i64(nd) else { return .None }
+    .Some(v != 0i64)
+}
+
+priv fn prv_nbt_i64(doc: nbt.NbtDoc, comp: u32, name: str) -> Option<i64> {
+    let .Some(nd) = doc.get_field(comp, name) else { return .None }
+    let tag: u8 = doc.tag_of(nd)
+    if tag != nbt.TAG_BYTE && tag != nbt.TAG_SHORT && tag != nbt.TAG_INT && tag != nbt.TAG_LONG {
+        return .None
+    }
+    doc.as_i64(nd)
+}
+
+priv fn prv_nbt_str(doc: nbt.NbtDoc, comp: u32, name: str) -> Option<str> {
+    let .Some(nd) = doc.get_field(comp, name) else { return .None }
+    if doc.tag_of(nd) != nbt.TAG_STRING {
+        return .None
+    }
+    let .Some(s) = doc.as_str(nd) else { return .None }
+    if s.len() > MAX_OVERRIDE_STR_BYTES {
+        return .None
+    }
+    .Some(s)
+}
+
+/// Parses a canonical named NBT `minecraft:custom_data` payload (returned by
+/// `WorldRead.component_read(meta_id, id_hash("minecraft:custom_data"), ...)`)
+/// and extracts the optional `shulkerboxtooltip` compound (all 15 upstream fields).
+/// Fails closed (`.None`) when absent, malformed, oversized, or deeply nested.
+pub fn parse_preview_overrides_nbt(raw: [u8]) -> Option<PreviewOverrides> {
+    if raw.len() < 4u64 || raw.len() > MAX_OVERRIDE_NBT_BYTES || raw[0u64] != nbt.TAG_COMPOUND {
+        return .None
+    }
+    let .Ok(doc) = try nbt.decode_nbt(raw, 8u32, 256u32) else {
+        return .None
+    }
+    let .Some(sub) = doc.get_field(doc.root, MOD_ID) else {
+        return .None
+    }
+    if doc.tag_of(sub) != nbt.TAG_COMPOUND {
+        return .None
+    }
+    let ov: PreviewOverrides = PreviewOverrides.empty()
+    ov.should_display = prv_nbt_bool(doc, sub, "should_display")
+    ov.full_preview_available = prv_nbt_bool(doc, sub, "full_preview_available")
+    ov.show_tooltip_hints = prv_nbt_bool(doc, sub, "show_tooltip_hints")
+    ov.can_insert_items = prv_nbt_bool(doc, sub, "can_insert_items")
+    ov.can_extract_items = prv_nbt_bool(doc, sub, "can_extract_items")
+
+    if prv_nbt_i64(doc, sub, "inventory_max_size") is .Some(v) {
+        if v >= 0i64 {
+            ov.inventory_max_size = .Some(if v > MAX_PREVIEW_SLOTS.to_i64() { MAX_PREVIEW_SLOTS } else { v.to_u32() })
+        }
+    }
+    if prv_nbt_i64(doc, sub, "active_slot_count") is .Some(v) {
+        if v >= 0i64 {
+            ov.active_slot_count = .Some(if v > MAX_PREVIEW_SLOTS.to_i64() { MAX_PREVIEW_SLOTS } else { v.to_u32() })
+        }
+    }
+    if prv_nbt_i64(doc, sub, "selected_slot") is .Some(v) {
+        ov.selected_slot = .Some(if v < 0i64 || v >= MAX_PREVIEW_SLOTS.to_i64() { -1i32 } else { v.to_i32() })
+    }
+    if prv_nbt_i64(doc, sub, "max_row_size") is .Some(v) {
+        if v >= 0i64 {
+            ov.max_row_size = .Some(if v > MAX_ROW_SIZE_CAP.to_i64() { MAX_ROW_SIZE_CAP.to_i32() } else { v.to_i32() })
+        }
+    }
+    if prv_nbt_i64(doc, sub, "compact_max_row_size") is .Some(v) {
+        if v >= 0i64 {
+            ov.compact_max_row_size = .Some(if v > MAX_ROW_SIZE_CAP.to_i64() { MAX_ROW_SIZE_CAP.to_i32() } else { v.to_i32() })
+        }
+    }
+    if prv_nbt_str(doc, sub, "tooltip_hint_lang_key") is .Some(s) {
+        if prv_is_safe_lang_key(s) {
+            ov.tooltip_hint_lang_key = s
+        }
+    }
+    if prv_nbt_str(doc, sub, "full_tooltip_hint_lang_key") is .Some(s) {
+        if prv_is_safe_lang_key(s) {
+            ov.full_tooltip_hint_lang_key = s
+        }
+    }
+    if prv_nbt_str(doc, sub, "lock_tooltip_hint_lang_key") is .Some(s) {
+        if prv_is_safe_lang_key(s) {
+            ov.lock_tooltip_hint_lang_key = s
+        }
+    }
+    if prv_nbt_str(doc, sub, "texture") is .Some(s) {
+        if is_safe_identifier(s, MAX_OVERRIDE_STR_BYTES) {
+            ov.texture = s
+        }
+    }
+    if doc.get_field(sub, "window_color") is .Some(wc_nd) {
+        let wt: u8 = doc.tag_of(wc_nd)
+        if wt == nbt.TAG_INT || wt == nbt.TAG_LONG || wt == nbt.TAG_SHORT {
+            if doc.as_i64(wc_nd) is .Some(v) {
+                if v >= 0i64 && v <= 0x00FF_FFFFi64 {
+                    ov.window_color = .Rgb { rgb: v.to_u32() }
+                }
+            }
+        } else if wt == nbt.TAG_COMPOUND {
+            let cat: str = prv_nbt_str(doc, wc_nd, "category") ?? ""
+            let cid: str = prv_nbt_str(doc, wc_nd, "id") ?? ""
+            if color_key_find(cat, cid) is .Some(idx) {
+                ov.window_color = .Key { idx }
+            }
+        }
+    }
+    .Some(move ov)
 }
