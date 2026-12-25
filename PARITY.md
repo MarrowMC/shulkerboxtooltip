@@ -3,7 +3,7 @@
 - **Upstream:** `https://github.com/MisterPeModder/ShulkerBoxTooltip`
 - **Pinned branch / tag / commit:** `26.4.x` / `v5.4.4+26.4` / `93da9fd282ebb1cc269971520cec91a8fb01561c`
 - **Upstream license:** MIT (`LICENSE-UPSTREAM`, blob `181b149446097728ab6d73357d08868cbf78d6e1`)
-- **Target:** Standalone vanilla Minecraft `26.4.1`, Marrow SDK `^0.3.6` (verified live on snapshot `0bf3194f`, `SDK_SCHEMA_HASH = 0x0FDF12AB58B9DC26`, `ABI_SCHEMA_HASH = 0xDB550342981E9415`, `SDK_OP_COUNT = 414`, `HOOK_ACTIVE_COUNT = 51`)
+- **Target:** Standalone vanilla Minecraft `26.4.1`, Marrow SDK `^0.3.8` (verified live on snapshot `0bf3194f`, `SDK_SCHEMA_HASH = 0x0FDF12AB58B9DC26`, `ABI_SCHEMA_HASH = 0xDB550342981E9415`, `SDK_OP_COUNT = 414`, `HOOK_ACTIVE_COUNT = 51`)
 - **Resource namespace:** `shulkerboxtooltip`
 - **Parity summary:** **71/71 applicable rows `done`** (7 `n/a` zero-count surfaces, `0` remaining, `0` blocked).
 
@@ -134,7 +134,7 @@ Note on `crafter`, `campfire`, and `jukebox`: in upstream `ShulkerBoxTooltip.jav
 ## Platform Notes and Verification
 
 - **Intentional sandbox difference:** The `Exit Minecraft` button in the restart-required modal is omitted because unprivileged Marrow mods cannot call `Minecraft.stop()`.
-- **Optional mod-drawer entrypoint:** Upstream's optional `ModMenu` button is replaced by `/shulkerboxtooltip` and `/sbt` in `v0.0.1`; optional `OPEN_CONFIG` mod-drawer wiring is planned for `v0.0.2` once that shared hook lands.
+- **Optional mod-drawer entrypoint:** Upstream's optional `ModMenu` button is replaced by `/shulkerboxtooltip` and `/sbt` in `v0.0.1`; optional `OPEN_CONFIG` mod-drawer wiring is planned for a later version once that shared hook lands.
 - **Verification (`0bf3194f`, Minecraft `26.4.1`):**
   - `marrow check . --strict-wiring`: 1 package, 6 edges, 0 cycles, 0 violations.
   - `marrow test .`: `20/20` passed (including `@budget(max_heap_allocs: 0)` hot-path checks and codec/NBT/layout/merge edge cases).

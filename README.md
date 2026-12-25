@@ -8,9 +8,9 @@ This project is not made by, endorsed by, or affiliated with MisterPeModder or M
 
 ## Status
 
-**`v0.0.1` pre-release (100% functional parity, `71/71` rows done in [`PARITY.md`](PARITY.md)).**
+**`v0.0.2` pre-release (100% functional parity, `71/71` rows done in [`PARITY.md`](PARITY.md)).**
 
-Requires Marrow `v0.3.7+` (post-`v0.3.6` `main` `0bf3194f`+, `HOOK_ITEM_TOOLTIP`, `HOOK_SCREEN_MOUSE`, `SDK_SCHEMA_HASH = 0x0FDF12AB58B9DC26`) on standalone vanilla Minecraft `26.4.1`.
+Requires Marrow `v0.3.8+` (`HOOK_ITEM_TOOLTIP`, `HOOK_SCREEN_MOUSE`, `SDK_SCHEMA_HASH = 0xEFD215AE648041DD`) on standalone vanilla Minecraft `26.4.1`.
 
 ## Features
 
