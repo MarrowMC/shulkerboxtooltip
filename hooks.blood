@@ -207,12 +207,23 @@ priv fn hk_refresh_keys(mut st: LiveState) needs { marrow.Input } {
     st.keys.lock_down = is_key_pressed(st.active_cfg.controls.lock_tooltip_key)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn hk_is_own_config_screen() -> bool needs { marrow.Ui } {
+    marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+}
+
+priv fn hk_close_own_config_screen(mut st: LiveState) needs { marrow.Ui } {
+    config_screen_reset(mut st.config_screen)
+    if hk_is_own_config_screen() {
+        let _: bool = marrow.Ui.close_local_screen()
+    }
+}
+
 priv fn hk_apply_config_action(mut st: LiveState, action: ConfigScreenAction) needs { marrow.Ui, marrow.Save } {
     match action {
         .None => {},
         .Close => {
-            config_screen_reset(mut st.config_screen)
-            let _: bool = marrow.Ui.close_local_screen()
+            hk_close_own_config_screen(mut st)
         },
         .SaveAndClose => {
             let to_save: Config = st.config_screen.editing
@@ -221,8 +232,7 @@ priv fn hk_apply_config_action(mut st: LiveState, action: ConfigScreenAction) ne
                 let has_sync: bool = st.is_remote_session && st.server_protocol.is_some()
                 st.active_cfg = apply_saved_preserving_server_sync(to_save, st.active_cfg.server, has_sync)
             }
-            config_screen_reset(mut st.config_screen)
-            let _: bool = marrow.Ui.close_local_screen()
+            hk_close_own_config_screen(mut st)
         },
         .SaveAndShowRestart => {
             let to_save: Config = st.config_screen.editing
@@ -765,11 +775,17 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Ass
     // Flush a deferred `/sbt` open request once `ChatScreen` finishes closing.
     hk_try_flush_pending_open(mut sl[0u64], true)
 
-    // If the host closed our MarrowScreen externally (after the open grace window), clear state.
+    // If the host closed or replaced our MarrowScreen externally, clear state without closing the other screen.
     if sl[0u64].config_screen.open {
-        if sl[0u64].config_screen.open_grace_ticks > 0u32 {
+        let host_open: bool = marrow.Ui.gui_screen_open()
+        let sid: u32 = marrow.Ui.gui_screen_id()
+        if host_open && sid == CONFIG_SCREEN_ID.to_u32() {
+            sl[0u64].config_screen.open_grace_ticks = 0u32
+        } else if host_open && sid != 0u32 {
+            config_screen_reset(mut sl[0u64].config_screen)
+        } else if sl[0u64].config_screen.open_grace_ticks > 0u32 {
             sl[0u64].config_screen.open_grace_ticks -= 1u32
-        } else if !marrow.Ui.gui_screen_open() {
+        } else {
             config_screen_reset(mut sl[0u64].config_screen)
         }
     }
@@ -803,7 +819,7 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save } {
     let esc_edge: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) || (esc_down && !sl[0u64].prev_esc_down)
     sl[0u64].prev_esc_down = esc_down
 
-    if sl[0u64].config_screen.open {
+    if sl[0u64].config_screen.open && hk_is_own_config_screen() {
         if sl[0u64].config_screen.capturing != .None {
             if poll_first_just_pressed_key() is .Some(code) {
                 if config_screen_apply_captured_key(mut sl[0u64].config_screen, code) {
@@ -861,7 +877,7 @@ pub fn on_screen_mouse() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Wo
     let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
     let cfg: Config = sl[0u64].active_cfg
-    if sl[0u64].config_screen.open || !cfg.preview.enable || cfg.preview.theme_bundle == .Vanilla {
+    if (sl[0u64].config_screen.open && hk_is_own_config_screen()) || !cfg.preview.enable || cfg.preview.theme_bundle == .Vanilla {
         marrow.state_release<StateAnchor>(move lease)
         return
     }
@@ -959,7 +975,7 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.As
     }
     let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
-    if sl[0u64].config_screen.open {
+    if sl[0u64].config_screen.open && hk_is_own_config_screen() {
         marrow.state_release<StateAnchor>(move lease)
         return
     }
@@ -1138,11 +1154,21 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, 
     hk_try_flush_pending_open(mut sl[0u64], false)
 
     if sl[0u64].config_screen.open {
-        sl[0u64].frame_preview.active = false
-        let act: ConfigScreenAction = config_screen_render(mut sl[0u64].config_screen)
-        hk_apply_config_action(mut sl[0u64], act)
-        marrow.state_release<StateAnchor>(move lease)
-        return
+        if hk_is_own_config_screen() {
+            sl[0u64].config_screen.open_grace_ticks = 0u32
+            sl[0u64].frame_preview.active = false
+            let act: ConfigScreenAction = config_screen_render(mut sl[0u64].config_screen)
+            hk_apply_config_action(mut sl[0u64], act)
+            marrow.state_release<StateAnchor>(move lease)
+            return
+        }
+        let sid: u32 = marrow.Ui.gui_screen_id()
+        if (marrow.Ui.gui_screen_open() && sid != 0u32) || sl[0u64].config_screen.open_grace_ticks == 0u32 {
+            config_screen_reset(mut sl[0u64].config_screen)
+        } else {
+            marrow.state_release<StateAnchor>(move lease)
+            return
+        }
     }
 
     // Never draw tooltip overlays on PauseScreen, ChatScreen, or outside a container screen.
