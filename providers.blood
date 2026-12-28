@@ -198,6 +198,8 @@ pub struct ResolvedProvider {
     pub full_row_size: u32
     /// Effective compact-mode row size (`1..=MAX_ROW_SIZE_CAP`).
     pub compact_row_size: u32
+    /// Whether compact preview mode is supported.
+    pub compact_preview_available: bool
     /// Whether full preview mode is supported.
     pub full_preview_available: bool
     /// Whether the preview window should display when requested.
@@ -503,6 +505,17 @@ pub fn compute_preview_type(cfg: Config, keys: PreviewKeyState, has_full_preview
     }
 }
 
+/// Computes the active `PreviewType` for a `ResolvedProvider`, honoring custom
+/// providers that advertise full-only (`!compact_preview_available`) or compact-only.
+@budget(max_heap_allocs: 0)
+pub fn compute_resolved_preview_type(cfg: Config, rp: ResolvedProvider, keys: PreviewKeyState) -> PreviewType {
+    if !rp.compact_preview_available && rp.full_preview_available {
+        if cfg.preview.always_on || keys.preview_down { .Full } else { .NoPreview }
+    } else {
+        compute_preview_type(cfg, keys, rp.full_preview_available)
+    }
+}
+
 /// Resolves a `ProviderSpec` plus `PreviewStackMeta` (including `PreviewOverrides`)
 /// and `non_empty_count` into a `ResolvedProvider`. Returns `.None` when no provider
 /// matches or `META_FLAG_HIDE_TOOLTIP` is set.
@@ -516,13 +529,64 @@ pub fn resolve_provider(
         return .None
     }
     let has_container: bool = (meta.flags & META_FLAG_HAS_CONTAINER) != 0u32
-    let has_bundle: bool = (meta.flags & META_FLAG_HAS_BUNDLE) != 0u32
-    let has_loot: bool = (meta.flags & META_FLAG_HAS_LOOT_TABLE) != 0u32
-    let has_be_data: bool = (meta.flags & META_FLAG_HAS_BLOCK_ENTITY_DATA) != 0u32
-
     let .Some(spec) = provider_lookup_stack(reg, meta.item_hash, has_container, cfg.preview.generic_container_preview) else {
         return .None
     }
+    .Some(prv_resolve_spec(spec, cfg, meta, non_empty_count, .None, true, true, .None))
+}
+
+/// Resolves a provider and window tint while consulting third-party runtime
+/// registrations in `api` (`shulkerboxtooltip.api.v1`). Takes a zero-overhead
+/// fast path to `resolve_provider` when `api` is empty.
+pub fn resolve_provider_with_api(
+    reg: ProviderRegistry,
+    api: CustomApiRegistry,
+    cfg: Config,
+    meta: PreviewStackMeta,
+    non_empty_count: u32,
+) -> Option<ResolvedProvider> {
+    if api.providers.is_empty() && api.color_keys.is_empty() {
+        return resolve_provider(reg, cfg, meta, non_empty_count)
+    }
+    if (meta.flags & META_FLAG_HIDE_TOOLTIP) != 0u32 {
+        return .None
+    }
+    if api_winning_provider(api, reg, meta.item_hash) is .Some(cp) {
+        let spec: ProviderSpec = custom_provider_to_spec(cp)
+        let allow_compact: bool = (cp.flags & API_PROV_FLAG_ALLOW_COMPACT) != 0u16
+        let allow_full: bool = (cp.flags & API_PROV_FLAG_ALLOW_FULL) != 0u16
+        let hint_ov: Option<bool> = if (cp.flags & API_PROV_FLAG_SHOW_HINTS) != 0u16 {
+            .Some(true)
+        } else if (cp.flags & API_PROV_FLAG_HIDE_HINTS) != 0u16 {
+            .Some(false)
+        } else {
+            .None
+        }
+        let custom_rgb: Option<u32> = api_resolve_color(api, cp.color_key_hash, meta.item_hash)
+        return .Some(prv_resolve_spec(spec, cfg, meta, non_empty_count, custom_rgb, allow_compact, allow_full, hint_ov))
+    }
+    let has_container: bool = (meta.flags & META_FLAG_HAS_CONTAINER) != 0u32
+    let .Some(spec) = provider_lookup_stack(reg, meta.item_hash, has_container, cfg.preview.generic_container_preview) else {
+        return .None
+    }
+    let custom_rgb: Option<u32> = api_resolve_color(api, 0u64, meta.item_hash)
+    .Some(prv_resolve_spec(spec, cfg, meta, non_empty_count, custom_rgb, true, true, .None))
+}
+
+priv fn prv_resolve_spec(
+    spec: ProviderSpec,
+    cfg: Config,
+    meta: PreviewStackMeta,
+    non_empty_count: u32,
+    custom_rgb: Option<u32>,
+    base_compact_avail: bool,
+    base_full_avail: bool,
+    hint_override: Option<bool>,
+) -> ResolvedProvider {
+    let has_container: bool = (meta.flags & META_FLAG_HAS_CONTAINER) != 0u32
+    let has_bundle: bool = (meta.flags & META_FLAG_HAS_BUNDLE) != 0u32
+    let has_loot: bool = (meta.flags & META_FLAG_HAS_LOOT_TABLE) != 0u32
+    let has_be_data: bool = (meta.flags & META_FLAG_HAS_BLOCK_ENTITY_DATA) != 0u32
 
     let eff_theme: Theme = if spec.kind == .Bundle {
         match cfg.preview.theme_bundle {
@@ -609,18 +673,17 @@ pub fn resolve_provider(
         .EnderChest => true,
         .Bundle => true,
     }
-    let show_hints: bool = meta.overrides.show_tooltip_hints ?? base_hints
-    let full_avail: bool = meta.overrides.full_preview_available ?? true
+    let show_hints: bool = meta.overrides.show_tooltip_hints ?? (hint_override ?? base_hints)
+    let full_avail: bool = meta.overrides.full_preview_available ?? base_full_avail
+    let compact_avail: bool = if !full_avail { true } else { base_compact_avail }
 
-    let window_rgb: u32 = if !cfg.colors.colored_preview {
-        color_table_get(cfg.colors.palette, COLOR_DEFAULT)
-    } else {
-        match meta.overrides.window_color {
-            .None => color_table_get(cfg.colors.palette, spec.color_key),
-            .Key { idx } => color_table_get(cfg.colors.palette, idx),
-            .Rgb { rgb } => rgb & 0x00FF_FFFFu32,
-        }
-    }
+    let window_rgb: u32 = color_resolve_window_rgb(
+        cfg.colors.palette,
+        cfg.colors.colored_preview,
+        spec.color_key,
+        custom_rgb,
+        meta.overrides.window_color,
+    )
 
     let compact_hint: str = if !meta.overrides.tooltip_hint_lang_key.is_empty() {
         meta.overrides.tooltip_hint_lang_key.clone()
@@ -640,7 +703,7 @@ pub fn resolve_provider(
         "shulkerboxtooltip.hint.lock"
     }
 
-    .Some(ResolvedProvider {
+    ResolvedProvider {
         spec
         theme: eff_theme
         inv_max_size: inv_max
@@ -648,6 +711,7 @@ pub fn resolve_provider(
         selected_slot
         full_row_size: full_row
         compact_row_size: compact_row
+        compact_preview_available: compact_avail
         full_preview_available: full_avail
         should_display
         show_tooltip_hints: show_hints
@@ -655,7 +719,7 @@ pub fn resolve_provider(
         compact_hint_key: compact_hint
         full_hint_key: full_hint
         lock_hint_key: lock_hint
-    })
+    }
 }
 
 /// Returns `true` when the preview window is enabled, displayable, and actively requested.
@@ -663,7 +727,7 @@ pub fn resolve_provider(
 pub fn is_preview_active(cfg: Config, rp: ResolvedProvider, keys: PreviewKeyState) -> bool {
     cfg.preview.enable
         && rp.should_display
-        && compute_preview_type(cfg, keys, rp.full_preview_available) != .NoPreview
+        && compute_resolved_preview_type(cfg, rp, keys) != .NoPreview
 }
 
 /// Returns `true` when vanilla's built-in `ItemStack.getTooltipImage()` (e.g. bundle tooltip)
@@ -687,7 +751,7 @@ pub fn build_tooltip_lines(
         return out
     }
     let has_loot: bool = (meta.flags & META_FLAG_HAS_LOOT_TABLE) != 0u32
-    let ptype: PreviewType = compute_preview_type(cfg, keys, rp.full_preview_available)
+    let ptype: PreviewType = compute_resolved_preview_type(cfg, rp, keys)
 
     if cfg.tooltip.tooltip_type == .Mod {
         match rp.spec.kind {
@@ -734,7 +798,8 @@ pub fn build_tooltip_lines(
     if cfg.tooltip.show_key_hints && cfg.preview.enable && rp.should_display {
         let requested: bool = cfg.preview.always_on || keys.preview_down
         // Preview / full-preview key hint.
-        if !(requested && keys.full_down) && !(!rp.full_preview_available && requested) {
+        let can_toggle: bool = rp.full_preview_available && rp.compact_preview_available
+        if !(requested && keys.full_down) && !(!can_toggle && requested) {
             let pk_name: str = key_display_name(cfg.controls.preview_key)
             let prefix: str = if requested {
                 let fk_name: str = key_display_name(cfg.controls.full_preview_key)
@@ -747,7 +812,7 @@ pub fn build_tooltip_lines(
                 "${pk_name}: "
             }
             let hint_key: str = if ptype == .NoPreview {
-                if cfg.preview.swap_modes { rp.full_hint_key.clone() } else { rp.compact_hint_key.clone() }
+                if !rp.compact_preview_available || cfg.preview.swap_modes { rp.full_hint_key.clone() } else { rp.compact_hint_key.clone() }
             } else {
                 if cfg.preview.swap_modes { rp.compact_hint_key.clone() } else { rp.full_hint_key.clone() }
             }

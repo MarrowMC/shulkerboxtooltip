@@ -1,0 +1,1058 @@
+namespace shulkerboxtooltip
+
+// Cross-mod runtime preview-provider and color-key API exposed over Marrow's
+// synchronous `Core.service_*` bus (`shulkerboxtooltip.api.v1`, SDK `^0.3.10`).
+//
+// All request and response frames use fixed-layout, strictly validated
+// little-endian binary codecs and fail closed on truncated, trailing, or
+// out-of-range fields. When no third-party providers or colors are registered,
+// `CustomApiRegistry` holds zero heap allocations and every lookup returns
+// immediately after a single `is_empty()` check.
+
+/// Canonical service name declared in `marrow.blood` `provides`.
+pub const API_SERVICE_ID: str = "shulkerboxtooltip.api.v1"
+
+/// Canonical topic name used for dynamic topic-backed preview queries.
+pub const API_PREVIEW_TOPIC_ID: str = "shulkerboxtooltip.preview.v1"
+
+/// Four-byte little-endian magic `"SBA1"` (`0x31414253`) for dynamic preview frames.
+pub const API_WIRE_MAGIC: u32 = 0x3141_4253u32
+
+/// `shulkerboxtooltip.api.v1` major protocol version.
+pub const API_VERSION_MAJOR: u16 = 1u16
+
+/// `shulkerboxtooltip.api.v1` minor protocol version.
+pub const API_VERSION_MINOR: u16 = 0u16
+
+/// Opcode: query API version and registry limits (`0`-byte request, `16`-byte response).
+pub const OP_API_VERSION: u16 = 1u16
+
+/// Opcode: register or update a custom preview provider owned by `caller_slot` (`40`-byte request).
+pub const OP_REGISTER_PROVIDER: u16 = 2u16
+
+/// Opcode: unregister a custom preview provider owned by `caller_slot` (`8`-byte request).
+pub const OP_UNREGISTER_PROVIDER: u16 = 3u16
+
+/// Opcode: register or update a custom color key (and optional item mapping) owned by `caller_slot` (`24`-byte request).
+pub const OP_REGISTER_COLOR: u16 = 4u16
+
+/// Opcode: unregister a custom color key or single item mapping owned by `caller_slot` (`16`-byte request).
+pub const OP_UNREGISTER_COLOR: u16 = 5u16
+
+/// Opcode: remove all custom providers, color keys, and item-color mappings owned by `caller_slot` (`0`-byte request).
+pub const OP_CLEAR_OWNER: u16 = 6u16
+
+/// Default outbound opcode sent to dynamic preview providers (`Core.service_call` and `shulkerboxtooltip.preview.v1`).
+pub const OP_PREVIEW_QUERY: u16 = 1u16
+
+/// Response status: operation succeeded.
+pub const API_STATUS_OK: u8 = 0u8
+
+/// Response status: malformed, truncated, oversized, or out-of-range request.
+pub const API_STATUS_BAD_REQ: u8 = 1u8
+
+/// Response status: unknown opcode.
+pub const API_STATUS_UNKNOWN_OP: u8 = 2u8
+
+/// Response status: target entry does not exist.
+pub const API_STATUS_NOT_FOUND: u8 = 3u8
+
+/// Response status: target entry is owned by a different mod slot.
+pub const API_STATUS_NOT_OWNER: u8 = 4u8
+
+/// Response status: total or per-owner registry capacity reached.
+pub const API_STATUS_FULL: u8 = 5u8
+
+/// Response status: mod state is currently busy (re-entrant call).
+pub const API_STATUS_BUSY: u8 = 6u8
+
+/// `OP_REGISTER_PROVIDER` flag bit 0: compact preview mode is supported.
+pub const API_PROV_FLAG_ALLOW_COMPACT: u16 = 1u16 << 0u16
+
+/// `OP_REGISTER_PROVIDER` flag bit 1: full slot-by-slot preview mode is supported.
+pub const API_PROV_FLAG_ALLOW_FULL: u16 = 1u16 << 1u16
+
+/// `OP_REGISTER_PROVIDER` flag bit 2: item honors `minecraft:container_loot` (hides ungenerated contents).
+pub const API_PROV_FLAG_CAN_USE_LOOT_TABLES: u16 = 1u16 << 2u16
+
+/// `OP_REGISTER_PROVIDER` flag bit 3: always show tooltip summary/key hints (even when empty).
+pub const API_PROV_FLAG_SHOW_HINTS: u16 = 1u16 << 3u16
+
+/// `OP_REGISTER_PROVIDER` flag bit 4: suppress tooltip summary/key hints unless overridden by `custom_data`.
+pub const API_PROV_FLAG_HIDE_HINTS: u16 = 1u16 << 4u16
+
+/// `OP_REGISTER_PROVIDER` flag bit 5: fetch dynamic preview stacks via `Core.service_emit` on `shulkerboxtooltip.preview.v1`.
+pub const API_PROV_FLAG_USE_TOPIC_CALLBACK: u16 = 1u16 << 5u16
+
+/// Bitmask of all valid `OP_REGISTER_PROVIDER` flag bits.
+pub const API_PROV_FLAG_MASK: u16 = 0x003Fu16
+
+/// Dynamic preview response flag bit 0: `active_slot_count` is populated.
+pub const API_PREVIEW_RESP_FLAG_ACTIVE_SLOTS: u8 = 1u8 << 0u8
+
+/// Dynamic preview response flag bit 1: `color_rgb` is populated.
+pub const API_PREVIEW_RESP_FLAG_COLOR_RGB: u8 = 1u8 << 1u8
+
+/// Bitmask of all valid dynamic preview response flag bits.
+pub const API_PREVIEW_RESP_FLAG_MASK: u8 = 0x03u8
+
+/// Dynamic preview response status: provider did not supply a preview for this stack.
+pub const API_PREVIEW_STATUS_UNHANDLED: u8 = 1u8
+
+/// Maximum total custom preview providers across all mod slots.
+pub const MAX_CUSTOM_PROVIDERS: u64 = 256u64
+
+/// Maximum custom preview providers owned by a single mod slot.
+pub const MAX_CUSTOM_PROVIDERS_PER_OWNER: u64 = 64u64
+
+/// Maximum total custom color keys across all mod slots.
+pub const MAX_CUSTOM_COLORS: u64 = 256u64
+
+/// Maximum custom color keys owned by a single mod slot.
+pub const MAX_CUSTOM_COLORS_PER_OWNER: u64 = 64u64
+
+/// Maximum total custom `item_hash -> color_key_hash` mappings across all mod slots.
+pub const MAX_CUSTOM_ITEM_COLORS: u64 = 256u64
+
+/// Maximum custom `item_hash -> color_key_hash` mappings owned by a single mod slot.
+pub const MAX_CUSTOM_ITEM_COLORS_PER_OWNER: u64 = 64u64
+
+/// Exact byte length of an `OP_API_VERSION` response.
+pub const API_VERSION_RESP_BYTES: u64 = 16u64
+
+/// Exact byte length of a standard 4-byte status response.
+pub const API_STATUS_RESP_BYTES: u64 = 4u64
+
+/// Exact byte length of an `OP_CLEAR_OWNER` response.
+pub const API_CLEAR_RESP_BYTES: u64 = 8u64
+
+/// Exact byte length of an `OP_REGISTER_PROVIDER` request.
+pub const API_REG_PROVIDER_REQ_BYTES: u64 = 40u64
+
+/// Exact byte length of an `OP_UNREGISTER_PROVIDER` request.
+pub const API_UNREG_PROVIDER_REQ_BYTES: u64 = 8u64
+
+/// Exact byte length of an `OP_REGISTER_COLOR` request.
+pub const API_REG_COLOR_REQ_BYTES: u64 = 24u64
+
+/// Exact byte length of an `OP_UNREGISTER_COLOR` request.
+pub const API_UNREG_COLOR_REQ_BYTES: u64 = 16u64
+
+/// Exact byte length of an outbound `OP_PREVIEW_QUERY` request.
+pub const API_PREVIEW_REQ_BYTES: u64 = 24u64
+
+/// Fixed header byte length of an `OP_PREVIEW_QUERY` response.
+pub const API_PREVIEW_RESP_HDR_BYTES: u64 = 16u64
+
+/// Encoded byte length of one item entry in an `OP_PREVIEW_QUERY` response.
+pub const API_PREVIEW_ITEM_BYTES: u64 = 32u64
+
+/// Maximum valid byte length of a single `OP_PREVIEW_QUERY` response (`16 + 256 * 32 = 8208`).
+pub const API_PREVIEW_RESP_MAX_BYTES: u64 = 16u64 + 256u64 * 32u64
+
+/// Initial scratch buffer size allocated lazily for dynamic preview callbacks (`16 KiB`).
+pub const API_PREVIEW_SCRATCH_INIT_BYTES: u64 = 16_384u64
+
+/// Maximum scratch buffer size allowed when retrying `Core.service_emit` on `SERVICE_ERR_TOO_SMALL` (`64 KiB`).
+pub const API_PREVIEW_EMIT_MAX_BYTES: u64 = 65_536u64
+
+/// One custom preview provider registered by a third-party mod slot.
+@derive(Copy, Eq)
+pub struct CustomProvider {
+    /// Owning mod slot ID (`caller_slot` from `on_service_call`).
+    pub owner_slot: u32
+    /// Canonical `xxh64("ns:path", 0)` target item hash (always non-zero).
+    pub item_hash: u64
+    /// Registration priority (higher wins; vanilla explicit providers use `1000`).
+    pub priority: i32
+    /// Maximum preview inventory slot count (`1..=MAX_PREVIEW_SLOTS`).
+    pub max_inv_size: u32
+    /// Full-mode row size (`0` uses `config.preview.default_max_row_size`, else `1..=MAX_ROW_SIZE_CAP`).
+    pub max_row_size: i32
+    /// Compact-mode row size (`0` uses `config.preview.default_max_row_size`, else `1..=MAX_ROW_SIZE_CAP`).
+    pub compact_max_row_size: i32
+    /// Validated bitmask of `API_PROV_FLAG_*`.
+    pub flags: u16
+    /// Outbound opcode for `Core.service_call` (`0` uses `OP_PREVIEW_QUERY`).
+    pub callback_op: u16
+    /// Optional custom color key hash (`0` when unset).
+    pub color_key_hash: u64
+    /// Optional provider service hash for dynamic `Core.service_call` (`0` when static or topic-backed).
+    pub callback_service_hash: u64
+}
+
+/// One custom color key registered by a third-party mod slot (matches upstream `ColorRegistry`).
+@derive(Copy, Eq)
+pub struct CustomColorKey {
+    /// Owning mod slot ID (`caller_slot`).
+    pub owner_slot: u32
+    /// Canonical non-zero 64-bit color key hash.
+    pub color_key_hash: u64
+    /// Default 24-bit `0x00RRGGBB` preview window tint.
+    pub default_rgb: u32
+}
+
+/// One custom `item_hash -> color_key_hash` mapping registered by a third-party mod slot.
+@derive(Copy, Eq)
+pub struct CustomItemColor {
+    /// Owning mod slot ID (`caller_slot`).
+    pub owner_slot: u32
+    /// Canonical non-zero `xxh64("ns:path", 0)` item hash.
+    pub item_hash: u64
+    /// Target `CustomColorKey.color_key_hash`.
+    pub color_key_hash: u64
+}
+
+/// Optional per-stack metadata returned alongside items by a dynamic preview callback.
+@derive(Copy, Eq)
+pub struct DynamicPreviewMeta {
+    /// Whether the provider returned a valid `API_STATUS_OK` response.
+    pub handled: bool
+    /// Optional active slot count override (`0..=MAX_PREVIEW_SLOTS`).
+    pub active_slot_count: Option<u32>
+    /// Optional 24-bit `0x00RRGGBB` window tint override.
+    pub color_rgb: Option<u32>
+}
+
+/// Bounded runtime registry of third-party providers and color keys.
+pub struct CustomApiRegistry {
+    /// Registered custom providers in insertion order (unique per `(owner_slot, item_hash)`).
+    pub providers: Vec<CustomProvider>
+    /// Registered custom color keys (unique per `color_key_hash`).
+    pub color_keys: Vec<CustomColorKey>
+    /// Registered item-to-color-key mappings (unique per `(owner_slot, item_hash)`).
+    pub item_colors: Vec<CustomItemColor>
+}
+
+/// Constructs an empty `CustomApiRegistry` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn CustomApiRegistry.new() -> CustomApiRegistry {
+    CustomApiRegistry {
+        providers: Vec.new<CustomProvider>()
+        color_keys: Vec.new<CustomColorKey>()
+        item_colors: Vec.new<CustomItemColor>()
+    }
+}
+
+/// Returns an unhandled `DynamicPreviewMeta`.
+@budget(max_heap_allocs: 0)
+pub fn dynamic_preview_meta_empty() -> DynamicPreviewMeta {
+    DynamicPreviewMeta {
+        handled: false
+        active_slot_count: .None
+        color_rgb: .None
+    }
+}
+
+/// Returns `true` when `cp` fetches item stacks dynamically via `Core.service_call` or `Core.service_emit`.
+@budget(max_heap_allocs: 0)
+pub fn custom_provider_is_dynamic(cp: CustomProvider) -> bool {
+    cp.callback_service_hash != 0u64 || (cp.flags & API_PROV_FLAG_USE_TOPIC_CALLBACK) != 0u16
+}
+
+/// Converts a `CustomProvider` into a `ProviderSpec` suitable for container loading and layout.
+@budget(max_heap_allocs: 0)
+pub fn custom_provider_to_spec(cp: CustomProvider) -> ProviderSpec {
+    ProviderSpec {
+        item_hash: cp.item_hash
+        id28: fold_id28(cp.item_hash)
+        kind: .BlockEntity
+        max_inv_size: cp.max_inv_size
+        max_row_size: cp.max_row_size
+        compact_max_row_size: cp.compact_max_row_size
+        can_use_loot_tables: (cp.flags & API_PROV_FLAG_CAN_USE_LOOT_TABLES) != 0u16
+        color_key: COLOR_DEFAULT
+        priority: cp.priority
+    }
+}
+
+/// Zero-allocation lookup of the highest-priority custom provider for `item_hash`.
+/// Ties keep the earliest registered entry (matching upstream `PreviewProviderRegistryImpl`).
+@budget(max_heap_allocs: 0)
+pub fn api_lookup_provider(api: CustomApiRegistry, item_hash: u64) -> Option<CustomProvider> {
+    if api.providers.is_empty() || item_hash == 0u64 {
+        return .None
+    }
+    let best: Option<CustomProvider> = .None
+    let i: u64 = 0u64
+    while i < api.providers.len() {
+        let cur: CustomProvider = api.providers[i]
+        if cur.item_hash == item_hash {
+            if best is .Some(prev) {
+                if cur.priority > prev.priority {
+                    best = .Some(cur)
+                }
+            } else {
+                best = .Some(cur)
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Returns the winning `CustomProvider` for `item_hash` when it outranks any explicit
+/// vanilla entry in `vanilla` (`cp.priority > vanilla.priority`).
+@budget(max_heap_allocs: 0)
+pub fn api_winning_provider(
+    api: CustomApiRegistry,
+    vanilla: ProviderRegistry,
+    item_hash: u64,
+) -> Option<CustomProvider> {
+    let .Some(cp) = api_lookup_provider(api, item_hash) else {
+        return .None
+    }
+    if provider_lookup_hash(vanilla, item_hash) is .Some(vs) {
+        if cp.priority <= vs.priority {
+            return .None
+        }
+    }
+    .Some(cp)
+}
+
+/// Zero-allocation lookup of a custom color key's 24-bit `0x00RRGGBB` value.
+@budget(max_heap_allocs: 0)
+pub fn api_lookup_color_key(api: CustomApiRegistry, color_key_hash: u64) -> Option<u32> {
+    if api.color_keys.is_empty() || color_key_hash == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < api.color_keys.len() {
+        let ck: CustomColorKey = api.color_keys[i]
+        if ck.color_key_hash == color_key_hash {
+            return .Some(ck.default_rgb & 0x00FF_FFFFu32)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Zero-allocation lookup of a custom preview tint for `(color_key_hash, item_hash)`.
+/// Checks `color_key_hash` first (when non-zero), then falls back to `item_colors` for `item_hash`.
+@budget(max_heap_allocs: 0)
+pub fn api_resolve_color(api: CustomApiRegistry, color_key_hash: u64, item_hash: u64) -> Option<u32> {
+    if api.color_keys.is_empty() {
+        return .None
+    }
+    if color_key_hash != 0u64 {
+        if api_lookup_color_key(api, color_key_hash) is .Some(rgb) {
+            return .Some(rgb)
+        }
+    }
+    if item_hash == 0u64 || api.item_colors.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < api.item_colors.len() {
+        let ic: CustomItemColor = api.item_colors[i]
+        if ic.item_hash == item_hash {
+            if api_lookup_color_key(api, ic.color_key_hash) is .Some(rgb) {
+                return .Some(rgb)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian wire codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes a standard 4-byte status response (`status: u8, detail: u8, reserved: u16`).
+pub fn api_encode_status(status: u8, detail: u8) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(API_STATUS_RESP_BYTES)
+    w.push_u8(status)
+    w.push_u8(detail)
+    w.push_u16_le(0u16)
+    w.into_vec()
+}
+
+/// Encodes the 16-byte `OP_API_VERSION` response.
+pub fn api_encode_version_resp() -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(API_VERSION_RESP_BYTES)
+    w.push_u8(API_STATUS_OK)
+    w.push_u8(0u8)
+    w.push_u16_le(API_VERSION_MAJOR)
+    w.push_u16_le(API_VERSION_MINOR)
+    w.push_u16_le(MAX_CUSTOM_PROVIDERS.to_u16())
+    w.push_u16_le(MAX_CUSTOM_COLORS.to_u16())
+    w.push_u16_le(MAX_ROW_SIZE_CAP.to_u16())
+    w.push_u16_le(MAX_PREVIEW_SLOTS.to_u16())
+    w.push_u16_le(0u16)
+    w.into_vec()
+}
+
+/// Encodes a 40-byte `OP_REGISTER_PROVIDER` request payload.
+pub fn api_encode_register_provider(
+    item_hash: u64,
+    priority: i32,
+    max_inv_size: u16,
+    max_row_size: u16,
+    compact_max_row_size: u16,
+    flags: u16,
+    callback_op: u16,
+    color_key_hash: u64,
+    callback_service_hash: u64,
+) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(API_REG_PROVIDER_REQ_BYTES)
+    w.push_u64_le(item_hash)
+    w.push_i32_le(priority)
+    w.push_u16_le(max_inv_size)
+    w.push_u16_le(max_row_size)
+    w.push_u16_le(compact_max_row_size)
+    w.push_u16_le(flags)
+    w.push_u16_le(callback_op)
+    w.push_u16_le(0u16)
+    w.push_u64_le(color_key_hash)
+    w.push_u64_le(callback_service_hash)
+    w.into_vec()
+}
+
+/// Decodes and strictly validates a 40-byte `OP_REGISTER_PROVIDER` request for `owner_slot`.
+@budget(max_heap_allocs: 0)
+pub fn api_decode_register_provider(owner_slot: u32, req: [u8]) -> Option<CustomProvider> {
+    if req.len() != API_REG_PROVIDER_REQ_BYTES {
+        return .None
+    }
+    let .Some(item_hash) = prim.read_u64_le(req, 0u64) else { return .None }
+    let .Some(priority) = prim.read_i32_le(req, 8u64) else { return .None }
+    let .Some(max_inv) = prim.read_u16_le(req, 12u64) else { return .None }
+    let .Some(max_row) = prim.read_u16_le(req, 14u64) else { return .None }
+    let .Some(compact_row) = prim.read_u16_le(req, 16u64) else { return .None }
+    let .Some(flags) = prim.read_u16_le(req, 18u64) else { return .None }
+    let .Some(cb_op) = prim.read_u16_le(req, 20u64) else { return .None }
+    let .Some(reserved) = prim.read_u16_le(req, 22u64) else { return .None }
+    let .Some(color_key_hash) = prim.read_u64_le(req, 24u64) else { return .None }
+    let .Some(cb_svc) = prim.read_u64_le(req, 32u64) else { return .None }
+
+    if item_hash == 0u64 || reserved != 0u16 {
+        return .None
+    }
+    if max_inv == 0u16 || max_inv.to_u32() > MAX_PREVIEW_SLOTS {
+        return .None
+    }
+    if max_row.to_u32() > MAX_ROW_SIZE_CAP || compact_row.to_u32() > MAX_ROW_SIZE_CAP {
+        return .None
+    }
+    if (flags & (~API_PROV_FLAG_MASK)) != 0u16 {
+        return .None
+    }
+    let allow_compact: bool = (flags & API_PROV_FLAG_ALLOW_COMPACT) != 0u16
+    let allow_full: bool = (flags & API_PROV_FLAG_ALLOW_FULL) != 0u16
+    if !allow_compact && !allow_full {
+        return .None
+    }
+    let show_h: bool = (flags & API_PROV_FLAG_SHOW_HINTS) != 0u16
+    let hide_h: bool = (flags & API_PROV_FLAG_HIDE_HINTS) != 0u16
+    if show_h && hide_h {
+        return .None
+    }
+    let use_topic: bool = (flags & API_PROV_FLAG_USE_TOPIC_CALLBACK) != 0u16
+    if use_topic && (cb_svc != 0u64 || cb_op != 0u16) {
+        return .None
+    }
+    if !use_topic && cb_svc == 0u64 && cb_op != 0u16 {
+        return .None
+    }
+    if cb_svc != 0u64 && cb_svc == marrow.service_hash(API_SERVICE_ID) {
+        return .None
+    }
+
+    .Some(CustomProvider {
+        owner_slot
+        item_hash
+        priority
+        max_inv_size: max_inv.to_u32()
+        max_row_size: max_row.to_i32()
+        compact_max_row_size: compact_row.to_i32()
+        flags
+        callback_op: cb_op
+        color_key_hash
+        callback_service_hash: cb_svc
+    })
+}
+
+/// Encodes an 8-byte `OP_UNREGISTER_PROVIDER` request payload.
+pub fn api_encode_unregister_provider(item_hash: u64) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(API_UNREG_PROVIDER_REQ_BYTES)
+    w.push_u64_le(item_hash)
+    w.into_vec()
+}
+
+/// Encodes a 24-byte `OP_REGISTER_COLOR` request payload (`item_hash == 0` omits item mapping).
+pub fn api_encode_register_color(color_key_hash: u64, default_rgb: u32, item_hash: u64) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(API_REG_COLOR_REQ_BYTES)
+    w.push_u64_le(color_key_hash)
+    w.push_u32_le(default_rgb)
+    w.push_u32_le(0u32)
+    w.push_u64_le(item_hash)
+    w.into_vec()
+}
+
+/// Encodes a 16-byte `OP_UNREGISTER_COLOR` request payload (`item_hash == 0` removes key and all its mappings).
+pub fn api_encode_unregister_color(color_key_hash: u64, item_hash: u64) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(API_UNREG_COLOR_REQ_BYTES)
+    w.push_u64_le(color_key_hash)
+    w.push_u64_le(item_hash)
+    w.into_vec()
+}
+
+/// Encodes a 24-byte outbound `OP_PREVIEW_QUERY` request into a stack buffer.
+@budget(max_heap_allocs: 0)
+pub fn api_encode_preview_query(item_hash: u64, meta_id: u32, meta_flags: u32, max_slots: u16) -> [u8; 24] {
+    let buf: [u8; 24] = [0u8; 24]
+    let _: bool = prim.write_u32_le(mut buf, 0u64, API_WIRE_MAGIC)
+    let _: bool = prim.write_u16_le(mut buf, 4u64, API_VERSION_MAJOR)
+    let _: bool = prim.write_u16_le(mut buf, 6u64, max_slots)
+    let _: bool = prim.write_u64_le(mut buf, 8u64, item_hash)
+    let _: bool = prim.write_u32_le(mut buf, 16u64, meta_id)
+    let _: bool = prim.write_u32_le(mut buf, 20u64, meta_flags)
+    buf
+}
+
+/// Encodes a dynamic `OP_PREVIEW_QUERY` response frame for providers and tests.
+pub fn api_encode_preview_response(
+    items: [PreviewItem],
+    active_slot_count: Option<u16>,
+    color_rgb: Option<u32>,
+) -> Vec<u8> {
+    let n: u64 = if items.len() > MAX_PREVIEW_SLOTS.to_u64() { MAX_PREVIEW_SLOTS.to_u64() } else { items.len() }
+    let rflags: u8 = (if active_slot_count.is_some() { API_PREVIEW_RESP_FLAG_ACTIVE_SLOTS } else { 0u8 })
+        | (if color_rgb.is_some() { API_PREVIEW_RESP_FLAG_COLOR_RGB } else { 0u8 })
+    let act: u16 = active_slot_count ?? 0u16
+    let rgb: u32 = (color_rgb ?? 0u32) & 0x00FF_FFFFu32
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(API_PREVIEW_RESP_HDR_BYTES + n * API_PREVIEW_ITEM_BYTES)
+    w.push_u32_le(API_WIRE_MAGIC)
+    w.push_u8(API_STATUS_OK)
+    w.push_u8(rflags)
+    w.push_u16_le(n.to_u16())
+    w.push_u16_le(act)
+    w.push_u16_le(0u16)
+    w.push_u32_le(rgb)
+    let i: u64 = 0u64
+    while i < n {
+        let it: PreviewItem = items[i]
+        w.push_u16_le(it.slot)
+        w.push_u16_le(it.flags)
+        w.push_u32_le(it.meta_id)
+        w.push_u64_le(it.item_hash)
+        w.push_i64_le(it.count)
+        w.push_u32_le(it.damage)
+        w.push_u32_le(it.max_damage)
+        i += 1u64
+    }
+    w.into_vec()
+}
+
+/// Decodes and strictly validates an `OP_PREVIEW_QUERY` response into `out_items`.
+/// Fails closed and clears `out_items` on any malformed, truncated, trailing, or duplicate-slot payload.
+pub fn api_decode_preview_response(src: [u8], mut out_items: Vec<PreviewItem>) -> DynamicPreviewMeta {
+    out_items.clear()
+    if src.len() < API_PREVIEW_RESP_HDR_BYTES || src.len() > API_PREVIEW_RESP_MAX_BYTES {
+        return dynamic_preview_meta_empty()
+    }
+    let .Some(magic) = prim.read_u32_le(src, 0u64) else { return dynamic_preview_meta_empty() }
+    if magic != API_WIRE_MAGIC {
+        return dynamic_preview_meta_empty()
+    }
+    let status: u8 = src[4u64]
+    let rflags: u8 = src[5u64]
+    let .Some(count_u16) = prim.read_u16_le(src, 6u64) else { return dynamic_preview_meta_empty() }
+    let .Some(act_u16) = prim.read_u16_le(src, 8u64) else { return dynamic_preview_meta_empty() }
+    let .Some(reserved) = prim.read_u16_le(src, 10u64) else { return dynamic_preview_meta_empty() }
+    let .Some(rgb) = prim.read_u32_le(src, 12u64) else { return dynamic_preview_meta_empty() }
+
+    if reserved != 0u16 || (rflags & (~API_PREVIEW_RESP_FLAG_MASK)) != 0u8 {
+        return dynamic_preview_meta_empty()
+    }
+    if status != API_STATUS_OK {
+        return dynamic_preview_meta_empty()
+    }
+    let count: u64 = count_u16.to_u64()
+    if count > MAX_PREVIEW_SLOTS.to_u64() {
+        return dynamic_preview_meta_empty()
+    }
+    if src.len() != API_PREVIEW_RESP_HDR_BYTES + count * API_PREVIEW_ITEM_BYTES {
+        return dynamic_preview_meta_empty()
+    }
+    let has_act: bool = (rflags & API_PREVIEW_RESP_FLAG_ACTIVE_SLOTS) != 0u8
+    let has_rgb: bool = (rflags & API_PREVIEW_RESP_FLAG_COLOR_RGB) != 0u8
+    if has_act {
+        if act_u16.to_u32() > MAX_PREVIEW_SLOTS {
+            return dynamic_preview_meta_empty()
+        }
+    } else if act_u16 != 0u16 {
+        return dynamic_preview_meta_empty()
+    }
+    if has_rgb {
+        if rgb > 0x00FF_FFFFu32 {
+            return dynamic_preview_meta_empty()
+        }
+    } else if rgb != 0u32 {
+        return dynamic_preview_meta_empty()
+    }
+
+    let seen: [bool; 256] = [false; 256]
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = API_PREVIEW_RESP_HDR_BYTES + i * API_PREVIEW_ITEM_BYTES
+        let .Some(slot) = prim.read_u16_le(src, off) else {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        let .Some(iflags) = prim.read_u16_le(src, off + 2u64) else {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        let .Some(meta_id) = prim.read_u32_le(src, off + 4u64) else {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        let .Some(ihash) = prim.read_u64_le(src, off + 8u64) else {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        let .Some(qty) = prim.read_i64_le(src, off + 16u64) else {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        let .Some(dmg) = prim.read_u32_le(src, off + 24u64) else {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        let .Some(max_dmg) = prim.read_u32_le(src, off + 28u64) else {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        if slot.to_u32() >= MAX_PREVIEW_SLOTS || seen[slot.to_u64()] {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        if (iflags & (~ITEM_PREVIEW_FLAG_MASK)) != 0u16 || meta_id == META_ID_INVALID {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        if ihash == 0u64 || qty <= 0i64 {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        if (max_dmg == 0u32 && dmg != 0u32) || (max_dmg > 0u32 && dmg > max_dmg) {
+            out_items.clear()
+            return dynamic_preview_meta_empty()
+        }
+        seen[slot.to_u64()] = true
+        out_items.push(PreviewItem {
+            slot
+            flags: iflags
+            count: qty
+            item_hash: ihash
+            meta_id
+            damage: dmg
+            max_damage: max_dmg
+        })
+        i += 1u64
+    }
+
+    DynamicPreviewMeta {
+        handled: true
+        active_slot_count: if has_act { .Some(act_u16.to_u32()) } else { .None }
+        color_rgb: if has_rgb { .Some(rgb) } else { .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry mutations & `on_service_call` dispatch
+// ---------------------------------------------------------------------------
+
+priv fn api_remove_provider_at(mut v: Vec<CustomProvider>, idx: u64) {
+    let last: u64 = v.len() - 1u64
+    let i: u64 = idx
+    while i < last {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    let _: Option<CustomProvider> = try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn api_remove_color_key_at(mut v: Vec<CustomColorKey>, idx: u64) {
+    let last: u64 = v.len() - 1u64
+    let i: u64 = idx
+    while i < last {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    let _: Option<CustomColorKey> = try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn api_remove_item_color_at(mut v: Vec<CustomItemColor>, idx: u64) {
+    let last: u64 = v.len() - 1u64
+    let i: u64 = idx
+    while i < last {
+        v[i] = v[i + 1u64]
+        i += 1u64
+    }
+    let _: Option<CustomItemColor> = try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn api_is_winning_owner(
+    api: CustomApiRegistry,
+    vanilla: ProviderRegistry,
+    owner_slot: u32,
+    item_hash: u64,
+) -> u8 {
+    if api_winning_provider(api, vanilla, item_hash) is .Some(win) {
+        if win.owner_slot == owner_slot { 1u8 } else { 0u8 }
+    } else {
+        0u8
+    }
+}
+
+priv fn api_handle_register_provider(
+    mut api: CustomApiRegistry,
+    vanilla: ProviderRegistry,
+    caller_slot: u32,
+    req: [u8],
+) -> Vec<u8> {
+    let .Some(cp) = api_decode_register_provider(caller_slot, req) else {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    let owned: u64 = 0u64
+    let i: u64 = 0u64
+    while i < api.providers.len() {
+        let cur: CustomProvider = api.providers[i]
+        if cur.owner_slot == caller_slot {
+            if cur.item_hash == cp.item_hash {
+                api.providers[i] = cp
+                let active: u8 = api_is_winning_owner(api, vanilla, caller_slot, cp.item_hash)
+                return api_encode_status(API_STATUS_OK, active)
+            }
+            owned += 1u64
+        }
+        i += 1u64
+    }
+    if api.providers.len() >= MAX_CUSTOM_PROVIDERS || owned >= MAX_CUSTOM_PROVIDERS_PER_OWNER {
+        return api_encode_status(API_STATUS_FULL, 0u8)
+    }
+    api.providers.push(cp)
+    let active: u8 = api_is_winning_owner(api, vanilla, caller_slot, cp.item_hash)
+    api_encode_status(API_STATUS_OK, active)
+}
+
+priv fn api_handle_unregister_provider(
+    mut api: CustomApiRegistry,
+    caller_slot: u32,
+    req: [u8],
+) -> Vec<u8> {
+    if req.len() != API_UNREG_PROVIDER_REQ_BYTES {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    let .Some(item_hash) = prim.read_u64_le(req, 0u64) else {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    if item_hash == 0u64 {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    let saw_other_owner: bool = false
+    let i: u64 = 0u64
+    while i < api.providers.len() {
+        let cur: CustomProvider = api.providers[i]
+        if cur.item_hash == item_hash {
+            if cur.owner_slot == caller_slot {
+                api_remove_provider_at(mut api.providers, i)
+                return api_encode_status(API_STATUS_OK, 1u8)
+            }
+            saw_other_owner = true
+        }
+        i += 1u64
+    }
+    if saw_other_owner {
+        api_encode_status(API_STATUS_NOT_OWNER, 0u8)
+    } else {
+        api_encode_status(API_STATUS_NOT_FOUND, 0u8)
+    }
+}
+
+priv fn api_handle_register_color(
+    mut api: CustomApiRegistry,
+    caller_slot: u32,
+    req: [u8],
+) -> Vec<u8> {
+    if req.len() != API_REG_COLOR_REQ_BYTES {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    let .Some(ck_hash) = prim.read_u64_le(req, 0u64) else {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    let .Some(rgb) = prim.read_u32_le(req, 8u64) else {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    let .Some(reserved) = prim.read_u32_le(req, 12u64) else {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    let .Some(item_hash) = prim.read_u64_le(req, 16u64) else {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    if ck_hash == 0u64 || rgb > 0x00FF_FFFFu32 || reserved != 0u32 {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+
+    let ck_idx: Option<u64> = .None
+    let owned_ck: u64 = 0u64
+    let i: u64 = 0u64
+    while i < api.color_keys.len() {
+        let cur: CustomColorKey = api.color_keys[i]
+        if cur.color_key_hash == ck_hash {
+            if cur.owner_slot != caller_slot {
+                return api_encode_status(API_STATUS_NOT_OWNER, 0u8)
+            }
+            ck_idx = .Some(i)
+        }
+        if cur.owner_slot == caller_slot {
+            owned_ck += 1u64
+        }
+        i += 1u64
+    }
+
+    let ic_idx: Option<u64> = .None
+    let owned_ic: u64 = 0u64
+    if item_hash != 0u64 {
+        let j: u64 = 0u64
+        while j < api.item_colors.len() {
+            let cur: CustomItemColor = api.item_colors[j]
+            if cur.owner_slot == caller_slot {
+                if cur.item_hash == item_hash {
+                    ic_idx = .Some(j)
+                }
+                owned_ic += 1u64
+            }
+            j += 1u64
+        }
+    }
+
+    // Check both caps before mutating so a failed registration is atomic.
+    if ck_idx.is_none() && (api.color_keys.len() >= MAX_CUSTOM_COLORS || owned_ck >= MAX_CUSTOM_COLORS_PER_OWNER) {
+        return api_encode_status(API_STATUS_FULL, 0u8)
+    }
+    if item_hash != 0u64 && ic_idx.is_none() && (api.item_colors.len() >= MAX_CUSTOM_ITEM_COLORS || owned_ic >= MAX_CUSTOM_ITEM_COLORS_PER_OWNER) {
+        return api_encode_status(API_STATUS_FULL, 0u8)
+    }
+
+    if ck_idx is .Some(ki) {
+        api.color_keys[ki].default_rgb = rgb
+    } else {
+        api.color_keys.push(CustomColorKey {
+            owner_slot: caller_slot
+            color_key_hash: ck_hash
+            default_rgb: rgb
+        })
+    }
+
+    if item_hash != 0u64 {
+        if ic_idx is .Some(mi) {
+            api.item_colors[mi].color_key_hash = ck_hash
+        } else {
+            api.item_colors.push(CustomItemColor {
+                owner_slot: caller_slot
+                item_hash
+                color_key_hash: ck_hash
+            })
+        }
+    }
+    api_encode_status(API_STATUS_OK, 0u8)
+}
+
+priv fn api_handle_unregister_color(
+    mut api: CustomApiRegistry,
+    caller_slot: u32,
+    req: [u8],
+) -> Vec<u8> {
+    if req.len() != API_UNREG_COLOR_REQ_BYTES {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    let .Some(ck_hash) = prim.read_u64_le(req, 0u64) else {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    let .Some(item_hash) = prim.read_u64_le(req, 8u64) else {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+    if ck_hash == 0u64 {
+        return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+    }
+
+    let ck_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < api.color_keys.len() {
+        let cur: CustomColorKey = api.color_keys[i]
+        if cur.color_key_hash == ck_hash {
+            if cur.owner_slot != caller_slot {
+                return api_encode_status(API_STATUS_NOT_OWNER, 0u8)
+            }
+            ck_idx = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+
+    if item_hash != 0u64 {
+        let j: u64 = 0u64
+        while j < api.item_colors.len() {
+            let cur: CustomItemColor = api.item_colors[j]
+            if cur.owner_slot == caller_slot && cur.item_hash == item_hash && cur.color_key_hash == ck_hash {
+                api_remove_item_color_at(mut api.item_colors, j)
+                return api_encode_status(API_STATUS_OK, 1u8)
+            }
+            j += 1u64
+        }
+        return api_encode_status(API_STATUS_NOT_FOUND, 0u8)
+    }
+
+    let .Some(ki) = ck_idx else {
+        return api_encode_status(API_STATUS_NOT_FOUND, 0u8)
+    }
+    api_remove_color_key_at(mut api.color_keys, ki)
+    let removed: u64 = 1u64
+    let j: u64 = 0u64
+    while j < api.item_colors.len() {
+        let cur: CustomItemColor = api.item_colors[j]
+        if cur.owner_slot == caller_slot && cur.color_key_hash == ck_hash {
+            api_remove_item_color_at(mut api.item_colors, j)
+            removed += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    let rem_u8: u8 = if removed > 255u64 { 255u8 } else { removed.to_u8() }
+    api_encode_status(API_STATUS_OK, rem_u8)
+}
+
+/// Removes all custom providers, color keys, and item-color mappings owned by `owner_slot`.
+/// Returns `(removed_providers, removed_colors, removed_item_colors)`.
+pub fn api_clear_owner(mut api: CustomApiRegistry, owner_slot: u32) -> (u16, u16, u16) {
+    let rp: u64 = 0u64
+    let i: u64 = 0u64
+    while i < api.providers.len() {
+        if api.providers[i].owner_slot == owner_slot {
+            api_remove_provider_at(mut api.providers, i)
+            rp += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    let rc: u64 = 0u64
+    let j: u64 = 0u64
+    while j < api.color_keys.len() {
+        if api.color_keys[j].owner_slot == owner_slot {
+            api_remove_color_key_at(mut api.color_keys, j)
+            rc += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    let rm: u64 = 0u64
+    let k: u64 = 0u64
+    while k < api.item_colors.len() {
+        if api.item_colors[k].owner_slot == owner_slot {
+            api_remove_item_color_at(mut api.item_colors, k)
+            rm += 1u64
+        } else {
+            k += 1u64
+        }
+    }
+    (rp.to_u16(), rc.to_u16(), rm.to_u16())
+}
+
+/// Dispatches one `shulkerboxtooltip.api.v1` request against `api`.
+pub fn api_dispatch(
+    mut api: CustomApiRegistry,
+    vanilla: ProviderRegistry,
+    caller_slot: u32,
+    caller_caps: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> {
+    let _: u64 = caller_caps
+    match op {
+        1u16 => {
+            if req.len() != 0u64 {
+                api_encode_status(API_STATUS_BAD_REQ, 0u8)
+            } else {
+                api_encode_version_resp()
+            }
+        },
+        2u16 => api_handle_register_provider(mut api, vanilla, caller_slot, req),
+        3u16 => api_handle_unregister_provider(mut api, caller_slot, req),
+        4u16 => api_handle_register_color(mut api, caller_slot, req),
+        5u16 => api_handle_unregister_color(mut api, caller_slot, req),
+        6u16 => {
+            if req.len() != 0u64 {
+                return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+            }
+            let (rp, rc, rm): (u16, u16, u16) = api_clear_owner(mut api, caller_slot)
+            let w: prim.ByteWriter = prim.ByteWriter.with_capacity(API_CLEAR_RESP_BYTES)
+            w.push_u8(API_STATUS_OK)
+            w.push_u8(0u8)
+            w.push_u16_le(rp)
+            w.push_u16_le(rc)
+            w.push_u16_le(rm)
+            w.into_vec()
+        },
+        _ => api_encode_status(API_STATUS_UNKNOWN_OP, 0u8),
+    }
+}
+
+/// Fetches dynamic preview items for `cp` via `Core.service_call` or `Core.service_emit`
+/// on `shulkerboxtooltip.preview.v1` (accepting only the frame from `cp.owner_slot`).
+pub fn api_fetch_dynamic_preview(
+    cp: CustomProvider,
+    item_hash: u64,
+    meta_id: u32,
+    meta_flags: u32,
+    mut scratch: Vec<u8>,
+    mut out_items: Vec<PreviewItem>,
+) -> DynamicPreviewMeta needs { marrow.Core } {
+    out_items.clear()
+    let max_slots: u16 = clamp_u32(cp.max_inv_size, 1u32, MAX_PREVIEW_SLOTS).to_u16()
+    let req: [u8; 24] = api_encode_preview_query(item_hash, meta_id, meta_flags, max_slots)
+
+    if cp.callback_service_hash != 0u64 {
+        if !marrow.Core.service_exists(cp.callback_service_hash) {
+            return dynamic_preview_meta_empty()
+        }
+        if scratch.len() < API_PREVIEW_RESP_MAX_BYTES {
+            scratch = Vec.filled<u8>(API_PREVIEW_SCRATCH_INIT_BYTES, 0u8)
+        }
+        let op: u16 = if cp.callback_op == 0u16 { OP_PREVIEW_QUERY } else { cp.callback_op }
+        let n: i64 = marrow.Core.service_call(cp.callback_service_hash, op, req, mut scratch.view_of_mut())
+        if n <= 0i64 || n.to_u64() > API_PREVIEW_RESP_MAX_BYTES {
+            return dynamic_preview_meta_empty()
+        }
+        return api_decode_preview_response(scratch.view_of()[0u64..n.to_u64()], mut out_items)
+    }
+
+    if (cp.flags & API_PROV_FLAG_USE_TOPIC_CALLBACK) != 0u16 {
+        if scratch.len() < API_PREVIEW_SCRATCH_INIT_BYTES {
+            scratch = Vec.filled<u8>(API_PREVIEW_SCRATCH_INIT_BYTES, 0u8)
+        }
+        let topic_hash: u64 = marrow.service_hash(API_PREVIEW_TOPIC_ID)
+        let n: i64 = marrow.Core.service_emit(topic_hash, OP_PREVIEW_QUERY, req, mut scratch.view_of_mut())
+        if n == marrow.SERVICE_ERR_TOO_SMALL {
+            let need: u64 = marrow.service_needed_len(scratch.view_of()).to_u64()
+            if need > scratch.len() && need <= API_PREVIEW_EMIT_MAX_BYTES {
+                scratch = Vec.filled<u8>(need, 0u8)
+                n = marrow.Core.service_emit(topic_hash, OP_PREVIEW_QUERY, req, mut scratch.view_of_mut())
+            }
+        }
+        if n <= 0i64 || n.to_u64() > scratch.len() {
+            return dynamic_preview_meta_empty()
+        }
+        let frame_buf: [u8] = scratch.view_of()[0u64..n.to_u64()]
+        let cursor: u64 = 0u64
+        while marrow.decode_service_emit_next(frame_buf, mut cursor) is .Some((sub_slot, start, end)) {
+            if sub_slot == cp.owner_slot {
+                return api_decode_preview_response(frame_buf[start..end], mut out_items)
+            }
+        }
+    }
+    dynamic_preview_meta_empty()
+}

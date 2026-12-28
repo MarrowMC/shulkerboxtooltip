@@ -10,7 +10,7 @@ This project is not made by, endorsed by, or affiliated with MisterPeModder or M
 
 **`v0.0.2` pre-release (100% functional parity, `71/71` rows done in [`PARITY.md`](PARITY.md)).**
 
-Requires Marrow `v0.3.8+` (verified on `v0.3.9`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`, with `HOOK_ITEM_TOOLTIP`, `HOOK_SCREEN_MOUSE`, and `HOOK_SCREEN_LIFECYCLE`) on standalone vanilla Minecraft `26.4.1`.
+Requires Marrow `v0.3.10+` (with `HOOK_ITEM_TOOLTIP`, `HOOK_SCREEN_MOUSE`, `HOOK_SCREEN_LIFECYCLE`, and `Core.service_*`) on standalone vanilla Minecraft `26.4.1`.
 
 ## Features
 
@@ -21,7 +21,8 @@ Requires Marrow `v0.3.8+` (verified on `v0.3.9`, `SDK_SCHEMA_HASH = 0x4300B5E946
 - **Tooltip text and loot-table safety:** `Vanilla` / `Modded` / `None` tooltip modes, `Hide` / `Simple` / `Advanced` loot-table info (never unpacking or leaking loot seeds), `Hide Shulker Box Lore`, `tooltip_display.hide_tooltip` handling, and gold/white styled key hints.
 - **Live Ender Chest sync and persistent cache:** Protocol `2.0` handshake and Ender Chest sync (`None`, `Active` with 1000 ms debounce, `Passive` on hover), loot-seed-stripped `MCP1` component blobs for named/enchanted/nested items, strict fail-closed packet codecs, per-player rate limiting, owner-only isolation (no player ID in `C2SEnderChestUpdateRequest`), screen-close fallback capture, and checksummed (`SBEC` v1/v2 + `xxh64`) per-world client cache via `marrow.Save`.
 - **Native 5-tab configuration screen:** Open from Mod Menu's Configure button (Title Screen or Pause Menu) or in-game with `/shulkerboxtooltip` (or `/shulkerboxtooltip config`, `/sbt`). Covers all 22 options and 37 hex color entries with live swatches, per-entry Reset (`R`) and Undo (`U`), keybind capture (`Escape` unbinds), validation, unsaved-changes confirmation, restart-required notice, and two-step `Escape`. Persisted to `config/shulkerboxtooltip.bcfg`.
-- **Localization:** All 17 upstream MIT translation files under `assets/shulkerboxtooltip/lang/` (103 `en_us` keys) with active-locale lookup and built-in `en_us` fallback.
+- **Cross-mod runtime API (`shulkerboxtooltip.api.v1`):** Exposes bounded, owner-isolated preview-provider and color-key registration over Marrow's `Core.service_*` bus, supporting static `minecraft:container` providers and dynamic callbacks via `Core.service_call` or the `shulkerboxtooltip.preview.v1` topic.
+- **Localization:** All 18 upstream MIT translation files under `assets/shulkerboxtooltip/lang/` (103 `en_us` keys, including `pl_pl.json`) with active-locale lookup and built-in `en_us` fallback.
 
 ## Minimal Capabilities
 
@@ -51,5 +52,5 @@ Live headless Minecraft `26.4.1` E2E scenarios and golden snapshots live under [
 ## License and Attribution
 
 - Port code: MIT License ([`LICENSE`](LICENSE)).
-- Upstream Shulker Box Tooltip (`93da9fd282ebb1cc269971520cec91a8fb01561c`): MIT License, Copyright (c) 2019 Yanis Guaye ([`LICENSE-UPSTREAM`](LICENSE-UPSTREAM)).
+- Upstream Shulker Box Tooltip (`56763e01f518bb3eb19572aceb39e2a365a20d44`): MIT License, Copyright (c) 2019 Yanis Guaye ([`LICENSE-UPSTREAM`](LICENSE-UPSTREAM)).
 - Full provenance, contributor credits, and asset exclusions: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

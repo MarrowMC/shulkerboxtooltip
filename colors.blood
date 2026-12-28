@@ -339,3 +339,27 @@ pub fn color_key_find(category_id: str, color_id: str) -> Option<u8> {
     }
     .None
 }
+
+/// Resolves the effective 24-bit `0x00RRGGBB` preview window tint, honoring
+/// `colored_preview`, data-driven `WindowColorOverride`, and an optional custom
+/// runtime `ColorRegistry` tint before falling back to `fallback_key`.
+@budget(max_heap_allocs: 0)
+pub fn color_resolve_window_rgb(
+    palette: ColorTable,
+    colored_preview: bool,
+    fallback_key: u8,
+    custom_rgb: Option<u32>,
+    ov: WindowColorOverride,
+) -> u32 {
+    if !colored_preview {
+        return color_table_get(palette, COLOR_DEFAULT)
+    }
+    match ov {
+        .None => match custom_rgb {
+            .Some(rgb) => rgb & 0x00FF_FFFFu32,
+            .None => color_table_get(palette, fallback_key),
+        },
+        .Key { idx } => color_table_get(palette, idx),
+        .Rgb { rgb } => rgb & 0x00FF_FFFFu32,
+    }
+}
