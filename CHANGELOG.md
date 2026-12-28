@@ -2,6 +2,17 @@
 
 All notable changes to this unofficial Marrow port of Shulker Box Tooltip are recorded here.
 
+## 2026-12-28 v0.0.3
+
+### Highlights
+
+- The preview stays locked while you move through a menu with the keyboard. ([#7](https://github.com/MarrowMC/shulkerboxtooltip/pull/7))
+- Other mods can add previews and colours for their own containers. ([#7](https://github.com/MarrowMC/shulkerboxtooltip/pull/7))
+- Added a Polish translation. ([#7](https://github.com/MarrowMC/shulkerboxtooltip/pull/7))
+- Requires Marrow `v0.3.10` or newer.
+
+**Full Changelog**: https://github.com/MarrowMC/shulkerboxtooltip/compare/v0.0.2...v0.0.3
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights

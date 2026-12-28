@@ -8,7 +8,7 @@ This project is not made by, endorsed by, or affiliated with MisterPeModder or M
 
 ## Status
 
-**`v0.0.2` pre-release (100% functional parity, `71/71` rows done in [`PARITY.md`](PARITY.md)).**
+**`v0.0.3` pre-release (100% functional parity, `71/71` rows done in [`PARITY.md`](PARITY.md)).**
 
 Requires Marrow `v0.3.10+` (with `HOOK_ITEM_TOOLTIP`, `HOOK_SCREEN_MOUSE`, `HOOK_SCREEN_LIFECYCLE`, and `Core.service_*`) on standalone vanilla Minecraft `26.4.1`.
 
