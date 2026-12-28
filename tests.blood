@@ -38,7 +38,12 @@ priv fn tst_hot_path_zero_alloc(
     let _ds: Option<EnderChestSnapshot> = decode_s2c_ec_update(pkt_buf[0u64..en])
     let lock: SlotLockState = SlotLockState.new()
     let _ok: bool = slot_lock_update(mut lock, true, 1i32, 2u32, h, 0u32, true, 100i32, 100i32, false, IntRect { x: 0i32, y: 0i32, w: 16i32, h: 16i32 })
-    if spec_ok && pl.x >= 0i32 && pl.y >= 0i32 { n } else { 0u64 }
+    let empty_api: CustomApiRegistry = CustomApiRegistry.new()
+    let _cp: Option<CustomProvider> = api_winning_provider(empty_api, reg, h)
+    let _cc: Option<u32> = api_resolve_color(empty_api, 0x1234u64, h)
+    let _pq: [u8; 24] = api_encode_preview_query(h, 0u32, 0u32, 27u16)
+    let _cr: u32 = color_resolve_window_rgb(ColorTable.defaults(), true, COLOR_DEFAULT, _cc, .None)
+    if spec_ok && pl.x >= 0i32 && pl.y >= 0i32 && _cp.is_none() { n } else { 0u64 }
 }
 
 test "abbreviate_integer_matches_upstream_and_edge_cases" {
@@ -1568,6 +1573,425 @@ test "screen_lifecycle_open_config_and_return" {
         on_hud_2d()
         let draws_closed: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.nine_slice_draws.len())
         assert draws_closed == 0u64
+
+        on_shutdown()
+    }
+}
+
+test "slot_lock_keyboard_nav_sticky_across_mouse_alternation" {
+    let lock: SlotLockState = SlotLockState.new()
+    let r1: IntRect = IntRect { x: 40i32, y: 50i32, w: 16i32, h: 16i32 }
+    let r2: IntRect = IntRect { x: 48i32, y: 56i32, w: 16i32, h: 16i32 }
+
+    // 1. Lock starts with mouse, then switches to keyboard, then alternates back to mouse.
+    assert slot_lock_update(mut lock, true, 3i32, 1u32, 555u64, 0u32, true, 120i32, 130i32, false, r1)
+    assert lock.locked && !lock.is_keyboard_lock && lock.mouse_lock_x == 120i32 && lock.mouse_lock_y == 130i32
+
+    // Keyboard input while locked latches keyboard_rect and clears mouse anchor.
+    assert slot_lock_update(mut lock, true, 3i32, 1u32, 555u64, 0u32, true, 200i32, 210i32, true, r1)
+    assert lock.is_keyboard_lock && lock.keyboard_rect == r1
+    assert lock.mouse_lock_x == COORD_UNSET && lock.mouse_lock_y == COORD_UNSET
+
+    // Subsequent mouse movement must NOT snap back to mouse coords; updates to current slot_rect.
+    assert slot_lock_update(mut lock, true, 3i32, 1u32, 555u64, 0u32, true, 320i32, 240i32, false, r2)
+    assert lock.is_keyboard_lock && lock.keyboard_rect == r2
+    assert lock.mouse_lock_x == COORD_UNSET && lock.mouse_lock_y == COORD_UNSET
+
+    // Competing slot with keyboard_nav cannot steal or mutate the lock.
+    assert !slot_lock_update(mut lock, true, 3i32, 2u32, 666u64, 0u32, true, 10i32, 10i32, true, r1)
+    assert lock.slot_index == 1u32 && lock.keyboard_rect == r2
+
+    // Release resets sticky keyboard flag so a fresh mouse lock uses mouse coordinates again.
+    assert slot_lock_update(mut lock, false, 3i32, 1u32, 555u64, 0u32, true, 320i32, 240i32, false, r2)
+    assert !lock.locked && !lock.is_keyboard_lock
+    assert slot_lock_update(mut lock, true, 3i32, 1u32, 555u64, 0u32, true, 77i32, 88i32, false, r1)
+    assert lock.locked && !lock.is_keyboard_lock && lock.mouse_lock_x == 77i32 && lock.mouse_lock_y == 88i32
+
+    // 2. Verify `on_item_tooltip` pushes the mouse -> keyboard transition to `Ui.tooltip_lock_slot`
+    // and keeps `use_slot_rect == true` when alternating back to mouse.
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let sb_h: u64 = id_hash("minecraft:shulker_box")
+    let cobble_h: u64 = id_hash("minecraft:cobblestone")
+    let slots: [marrow.ContainerSlot; 1] = [
+        marrow.ContainerSlot { slot: 0u16, flags: 0u16, count: 16u32, item_hash: cobble_h, meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32 },
+    ]
+    marrow.sim_set_item_container(
+        s,
+        300u32,
+        marrow.ItemContainerInfo { flags: marrow.CONTAINER_INFO_HAS_CONTAINER, slot_count: 27u32, non_empty_count: 1u32, selected_index: -1i32, loot_table_bytes: 0u32, custom_data_bytes: 0u32 },
+        slots,
+        "",
+    )
+    provide { marrow.SimHost(s) } {
+        on_init()
+        marrow.sim_set_key(s, marrow.KEY_LEFT_SHIFT, true)
+        marrow.sim_set_key(s, marrow.KEY_LEFT_CONTROL, true)
+
+        let ctx: marrow.TooltipContext = marrow.TooltipContext {
+            item_hash: sb_h
+            meta_id: 300u32
+            count: 1u32
+            flags: marrow.TOOLTIP_FLAG_SHIFT | marrow.TOOLTIP_FLAG_CTRL | marrow.TOOLTIP_FLAG_FROM_SLOT_WIDGET
+            container_id: 4i32
+            slot_index: 2i32
+            slot_x: 100i32
+            slot_y: 80i32
+            slot_w: 16i32
+            slot_h: 16i32
+            mouse_x: 108i32
+            mouse_y: 88i32
+            kind: marrow.TOOLTIP_KIND_LINES
+            pad0: 0u8
+            pad1: 0u16
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(ctx))
+        })
+        on_item_tooltip()
+        let lk1: marrow.SimTooltipLock = std.sync.Shared.with_mutex<marrow.SimState, marrow.SimTooltipLock>(s, |mut st: marrow.SimState| st.tooltip.lock)
+        assert lk1.active && !lk1.use_slot_rect && lk1.anchor_x == 108i32 && lk1.anchor_y == 88i32
+
+        // Switch to keyboard focus while locked.
+        ctx.flags = ctx.flags | marrow.TOOLTIP_FLAG_KEYBOARD_FOCUS | marrow.TOOLTIP_FLAG_LOCKED
+        ctx.mouse_x = 400i32
+        ctx.mouse_y = 300i32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(ctx))
+        })
+        on_item_tooltip()
+        let lk2: marrow.SimTooltipLock = std.sync.Shared.with_mutex<marrow.SimState, marrow.SimTooltipLock>(s, |mut st: marrow.SimState| st.tooltip.lock)
+        assert lk2.active && lk2.use_slot_rect && lk2.anchor_x == 100i32 && lk2.anchor_y == 80i32
+
+        // Alternate back to mouse with a shifted slot rect: stays on slot rect, updates anchor.
+        ctx.flags = marrow.TOOLTIP_FLAG_SHIFT | marrow.TOOLTIP_FLAG_CTRL | marrow.TOOLTIP_FLAG_FROM_SLOT_WIDGET | marrow.TOOLTIP_FLAG_LOCKED
+        ctx.slot_x = 112i32
+        ctx.slot_y = 84i32
+        ctx.mouse_x = 500i32
+        ctx.mouse_y = 310i32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(ctx))
+        })
+        on_item_tooltip()
+        let lk3: marrow.SimTooltipLock = std.sync.Shared.with_mutex<marrow.SimState, marrow.SimTooltipLock>(s, |mut st: marrow.SimState| st.tooltip.lock)
+        assert lk3.active && lk3.use_slot_rect && lk3.anchor_x == 112i32 && lk3.anchor_y == 84i32
+
+        on_shutdown()
+    }
+}
+
+test "service_api_version_validation_ownership_priority_and_caps" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let svc: u64 = marrow.service_hash(API_SERVICE_ID)
+    let both: u16 = API_PROV_FLAG_ALLOW_COMPACT | API_PROV_FLAG_ALLOW_FULL
+    let empty: [u8; 0] = []
+    let one_byte: [u8; 1] = [0u8]
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // Unknown service hash returns empty bytes.
+        let wrong_svc: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash("other.api.v1"), OP_API_VERSION, empty)
+        assert wrong_svc.len() == 0u64
+
+        // OP_API_VERSION succeeds on empty request and rejects trailing bytes.
+        let ver: Vec<u8> = on_service_call(1u32, 0u64, svc, OP_API_VERSION, empty)
+        assert ver.len() == API_VERSION_RESP_BYTES
+        assert ver[0u64] == API_STATUS_OK
+        assert prim.read_u16_le(ver.view_of(), 2u64) == .Some(API_VERSION_MAJOR)
+        assert prim.read_u16_le(ver.view_of(), 4u64) == .Some(API_VERSION_MINOR)
+        assert prim.read_u16_le(ver.view_of(), 6u64) == .Some(MAX_CUSTOM_PROVIDERS.to_u16())
+        assert prim.read_u16_le(ver.view_of(), 8u64) == .Some(MAX_CUSTOM_COLORS.to_u16())
+        assert prim.read_u16_le(ver.view_of(), 10u64) == .Some(MAX_ROW_SIZE_CAP.to_u16())
+        assert prim.read_u16_le(ver.view_of(), 12u64) == .Some(MAX_PREVIEW_SLOTS.to_u16())
+        assert on_service_call(1u32, 0u64, svc, OP_API_VERSION, one_byte)[0u64] == API_STATUS_BAD_REQ
+
+        // Unknown opcode rejected.
+        assert on_service_call(1u32, 0u64, svc, 99u16, empty)[0u64] == API_STATUS_UNKNOWN_OP
+
+        // Malformed OP_REGISTER_PROVIDER payloads fail closed.
+        let bag_h: u64 = id_hash("mymod:backpack")
+        let valid_req: Vec<u8> = api_encode_register_provider(bag_h, 1000i32, 36u16, 9u16, 9u16, both, 0u16, 0u64, 0u64)
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, valid_req.view_of()[0u64..39u64])[0u64] == API_STATUS_BAD_REQ
+        let over_req: Vec<u8> = api_encode_register_provider(bag_h, 1000i32, 36u16, 9u16, 9u16, both, 0u16, 0u64, 0u64)
+        over_req.push(0u8)
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, over_req.view_of())[0u64] == API_STATUS_BAD_REQ
+        let bad_rsv: Vec<u8> = api_encode_register_provider(bag_h, 1000i32, 36u16, 9u16, 9u16, both, 0u16, 0u64, 0u64)
+        bad_rsv[22u64] = 1u8
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, bad_rsv.view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(0u64, 1000i32, 9u16, 9u16, 9u16, both, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 0u16, 9u16, 9u16, both, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 257u16, 9u16, 9u16, both, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 9u16, 65u16, 9u16, both, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 9u16, 9u16, 65u16, both, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 9u16, 9u16, 9u16, 0u16, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 9u16, 9u16, 9u16, both | 0x0080u16, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 9u16, 9u16, 9u16, both | API_PROV_FLAG_SHOW_HINTS | API_PROV_FLAG_HIDE_HINTS, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 9u16, 9u16, 9u16, both | API_PROV_FLAG_USE_TOPIC_CALLBACK, 0u16, 0u64, 0x99u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 9u16, 9u16, 9u16, both | API_PROV_FLAG_USE_TOPIC_CALLBACK, 2u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 9u16, 9u16, 9u16, both, 2u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(bag_h, 1000i32, 9u16, 9u16, 9u16, both, 1u16, 0u64, svc).view_of())[0u64] == API_STATUS_BAD_REQ
+
+        // Malformed color / unregister / clear requests fail closed.
+        assert on_service_call(1u32, 0u64, svc, OP_UNREGISTER_PROVIDER, api_encode_unregister_provider(0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_UNREGISTER_PROVIDER, one_byte)[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_COLOR, api_encode_register_color(0u64, 0x112233u32, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_COLOR, api_encode_register_color(0x10u64, 0xFF11_2233u32, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        let bad_col: Vec<u8> = api_encode_register_color(0x10u64, 0x112233u32, 0u64)
+        bad_col[12u64] = 1u8
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_COLOR, bad_col.view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_UNREGISTER_COLOR, api_encode_unregister_color(0u64, 0u64).view_of())[0u64] == API_STATUS_BAD_REQ
+        assert on_service_call(1u32, 0u64, svc, OP_CLEAR_OWNER, one_byte)[0u64] == API_STATUS_BAD_REQ
+
+        // Priority & owner isolation for providers (including vs vanilla priority 1000).
+        let chest_h: u64 = id_hash("minecraft:chest")
+        let r_low: Vec<u8> = on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(chest_h, 1000i32, 18u16, 6u16, 6u16, both, 0u16, 0u64, 0u64).view_of())
+        assert r_low[0u64] == API_STATUS_OK && r_low[1u64] == 0u8
+        let r_hi: Vec<u8> = on_service_call(2u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(chest_h, 1500i32, 54u16, 9u16, 9u16, both, 0u16, 0u64, 0u64).view_of())
+        assert r_hi[0u64] == API_STATUS_OK && r_hi[1u64] == 1u8
+
+        // Slot 1 registers backpack; slot 2 cannot unregister it.
+        let r_bag: Vec<u8> = on_service_call(1u32, 0u64, svc, OP_REGISTER_PROVIDER, valid_req.view_of())
+        assert r_bag[0u64] == API_STATUS_OK && r_bag[1u64] == 1u8
+        assert on_service_call(2u32, 0u64, svc, OP_UNREGISTER_PROVIDER, api_encode_unregister_provider(bag_h).view_of())[0u64] == API_STATUS_NOT_OWNER
+        assert on_service_call(2u32, 0u64, svc, OP_UNREGISTER_PROVIDER, api_encode_unregister_provider(0xDEADu64).view_of())[0u64] == API_STATUS_NOT_FOUND
+
+        // Color key registration, multi-item mapping, owner isolation, and unregister.
+        let ck: u64 = id_hash("mymod:colors/backpack")
+        let bag2_h: u64 = id_hash("mymod:backpack_large")
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_COLOR, api_encode_register_color(ck, 0x0033_6699u32, bag_h).view_of())[0u64] == API_STATUS_OK
+        assert on_service_call(1u32, 0u64, svc, OP_REGISTER_COLOR, api_encode_register_color(ck, 0x0033_66AAu32, bag2_h).view_of())[0u64] == API_STATUS_OK
+        assert on_service_call(2u32, 0u64, svc, OP_REGISTER_COLOR, api_encode_register_color(ck, 0x00FF_0000u32, 0u64).view_of())[0u64] == API_STATUS_NOT_OWNER
+        assert on_service_call(2u32, 0u64, svc, OP_UNREGISTER_COLOR, api_encode_unregister_color(ck, 0u64).view_of())[0u64] == API_STATUS_NOT_OWNER
+        let ur_one: Vec<u8> = on_service_call(1u32, 0u64, svc, OP_UNREGISTER_COLOR, api_encode_unregister_color(ck, bag2_h).view_of())
+        assert ur_one[0u64] == API_STATUS_OK && ur_one[1u64] == 1u8
+
+        // OP_CLEAR_OWNER removes only slot 1's entries and keeps slot 2's chest override.
+        let clr1: Vec<u8> = on_service_call(1u32, 0u64, svc, OP_CLEAR_OWNER, empty)
+        assert clr1.len() == API_CLEAR_RESP_BYTES && clr1[0u64] == API_STATUS_OK
+        assert prim.read_u16_le(clr1.view_of(), 2u64) == .Some(2u16)
+        assert prim.read_u16_le(clr1.view_of(), 4u64) == .Some(1u16)
+        assert prim.read_u16_le(clr1.view_of(), 6u64) == .Some(1u16)
+        assert on_service_call(2u32, 0u64, svc, OP_UNREGISTER_PROVIDER, api_encode_unregister_provider(chest_h).view_of())[0u64] == API_STATUS_OK
+
+        // Per-owner cap (64) and total cap (256) for providers and colors.
+        let owner: u32 = 10u32
+        while owner < 14u32 {
+            let k: u64 = 0u64
+            while k < MAX_CUSTOM_PROVIDERS_PER_OWNER {
+                let ih: u64 = 0x10_0000u64 + owner.to_u64() * 1000u64 + k
+                assert on_service_call(owner, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(ih, 100i32, 9u16, 3u16, 3u16, both, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_OK
+                assert on_service_call(owner, 0u64, svc, OP_REGISTER_COLOR, api_encode_register_color(ih, 0x0012_3456u32, ih).view_of())[0u64] == API_STATUS_OK
+                k += 1u64
+            }
+            // 65th for the same owner hits per-owner cap, while updating an existing entry still succeeds.
+            let extra: u64 = 0x90_0000u64 + owner.to_u64()
+            assert on_service_call(owner, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(extra, 100i32, 9u16, 3u16, 3u16, both, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_FULL
+            assert on_service_call(owner, 0u64, svc, OP_REGISTER_COLOR, api_encode_register_color(extra, 0x0012_3456u32, 0u64).view_of())[0u64] == API_STATUS_FULL
+            let first_ih: u64 = 0x10_0000u64 + owner.to_u64() * 1000u64
+            assert on_service_call(owner, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(first_ih, 200i32, 9u16, 3u16, 3u16, both, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_OK
+            owner += 1u32
+        }
+        // 4 * 64 = 256: a 5th owner hits the global cap.
+        assert on_service_call(14u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(0xBEEFu64, 100i32, 9u16, 3u16, 3u16, both, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_FULL
+        assert on_service_call(14u32, 0u64, svc, OP_REGISTER_COLOR, api_encode_register_color(0xBEEFu64, 0x0011_1111u32, 0u64).view_of())[0u64] == API_STATUS_FULL
+
+        on_shutdown()
+    }
+}
+
+test "service_api_dynamic_codec_and_simhost_static_and_dynamic_previews" {
+    // 1. Dynamic preview response codec round-trip and fail-closed rejection.
+    let iron_h: u64 = id_hash("minecraft:iron_ingot")
+    let gold_h: u64 = id_hash("minecraft:gold_ingot")
+    let sample: [PreviewItem; 2] = [
+        preview_item_new(0u16, iron_h, 2_500i64, 0u32),
+        PreviewItem { slot: 5u16, flags: ITEM_PREVIEW_FLAG_GLINT, count: 1i64, item_hash: gold_h, meta_id: 7u32, damage: 3u32, max_damage: 100u32 },
+    ]
+    let enc: Vec<u8> = api_encode_preview_response(sample, .Some(6u16), .Some(0x0022_88CCu32))
+    let out: Vec<PreviewItem> = Vec.new<PreviewItem>()
+    let dm: DynamicPreviewMeta = api_decode_preview_response(enc.view_of(), mut out)
+    assert dm.handled && dm.active_slot_count == .Some(6u32) && dm.color_rgb == .Some(0x0022_88CCu32)
+    assert out.len() == 2u64 && out[0u64].count == 2_500i64 && out[1u64].slot == 5u16
+
+    // Truncated, trailing, bad magic, duplicate slot, invalid count, invalid damage, invalid meta_id.
+    assert !api_decode_preview_response(enc.view_of()[0u64..(enc.len() - 1u64)], mut out).handled && out.is_empty()
+    let bad_magic: Vec<u8> = api_encode_preview_response(sample, .None, .None)
+    bad_magic[0u64] = 0u8
+    assert !api_decode_preview_response(bad_magic.view_of(), mut out).handled && out.is_empty()
+    let dup: [PreviewItem; 2] = [preview_item_new(1u16, iron_h, 1i64, 0u32), preview_item_new(1u16, gold_h, 1i64, 0u32)]
+    assert !api_decode_preview_response(api_encode_preview_response(dup, .None, .None).view_of(), mut out).handled && out.is_empty()
+    let bad_qty: [PreviewItem; 1] = [preview_item_new(0u16, iron_h, 0i64, 0u32)]
+    assert !api_decode_preview_response(api_encode_preview_response(bad_qty, .None, .None).view_of(), mut out).handled
+    let bad_meta: [PreviewItem; 1] = [preview_item_new(0u16, iron_h, 1i64, META_ID_INVALID)]
+    assert !api_decode_preview_response(api_encode_preview_response(bad_meta, .None, .None).view_of(), mut out).handled
+    let bad_dmg: [PreviewItem; 1] = [PreviewItem { slot: 0u16, flags: 0u16, count: 1i64, item_hash: iron_h, meta_id: 0u32, damage: 10u32, max_damage: 5u32 }]
+    assert !api_decode_preview_response(api_encode_preview_response(bad_dmg, .None, .None).view_of(), mut out).handled
+    let bad_slot: [PreviewItem; 1] = [preview_item_new(256u16, iron_h, 1i64, 0u32)]
+    assert !api_decode_preview_response(api_encode_preview_response(bad_slot, .None, .None).view_of(), mut out).handled
+
+    // 2. Color & mode resolution via `resolve_provider_with_api`.
+    let vanilla: ProviderRegistry = ProviderRegistry.vanilla()
+    let api: CustomApiRegistry = CustomApiRegistry.new()
+    let cfg: Config = Config.defaults()
+    let crate_h: u64 = id_hash("mymod:crate")
+    let ck_h: u64 = id_hash("mymod:crate_color")
+    let _: Vec<u8> = api_dispatch(mut api, vanilla, 1u32, 0u64, OP_REGISTER_COLOR, api_encode_register_color(ck_h, 0x0044_AA55u32, crate_h).view_of())
+    let _: Vec<u8> = api_dispatch(mut api, vanilla, 1u32, 0u64, OP_REGISTER_PROVIDER, api_encode_register_provider(crate_h, 500i32, 12u16, 4u16, 4u16, API_PROV_FLAG_ALLOW_FULL, 0u16, ck_h, 0u64).view_of())
+    let cm: PreviewStackMeta = PreviewStackMeta.new(crate_h)
+    let .Some(rp) = resolve_provider_with_api(vanilla, api, cfg, cm, 1u32) else { assert false
+        return
+    }
+    assert rp.inv_max_size == 12u32 && rp.full_row_size == 4u32 && rp.window_rgb == 0x0044_AA55u32
+    assert !rp.compact_preview_available && rp.full_preview_available
+    let ks: PreviewKeyState = PreviewKeyState { preview_down: true, full_down: false, lock_down: false, lock_hints_enabled: false }
+    assert compute_resolved_preview_type(cfg, rp, ks) == .Full
+    // `colored_preview = false` falls back to COLOR_DEFAULT.
+    let cfg_mono: Config = cfg
+    cfg_mono.colors.colored_preview = false
+    let .Some(rp_mono) = resolve_provider_with_api(vanilla, api, cfg_mono, cm, 1u32) else { assert false
+        return
+    }
+    assert rp_mono.window_rgb == color_table_get(cfg.colors.palette, COLOR_DEFAULT)
+    // Item-color mapping also tints a generic container item without a custom provider.
+    let gen_h: u64 = id_hash("mymod:generic_box")
+    let _: Vec<u8> = api_dispatch(mut api, vanilla, 1u32, 0u64, OP_REGISTER_COLOR, api_encode_register_color(ck_h, 0x0044_AA55u32, gen_h).view_of())
+    let gm: PreviewStackMeta = PreviewStackMeta.new(gen_h)
+    gm.flags = META_FLAG_HAS_CONTAINER
+    let .Some(rp_gen) = resolve_provider_with_api(vanilla, api, cfg, gm, 1u32) else { assert false
+        return
+    }
+    assert rp_gen.spec.kind == .GenericContainer && rp_gen.window_rgb == 0x0044_AA55u32
+
+    // 3. End-to-end SimHost: static provider (with generic disabled), dynamic service_call, and dynamic topic emit.
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let svc: u64 = marrow.service_hash(API_SERVICE_ID)
+    let both: u16 = API_PROV_FLAG_ALLOW_COMPACT | API_PROV_FLAG_ALLOW_FULL
+    let static_h: u64 = id_hash("mymod:static_satchel")
+    let dyn_svc_h: u64 = id_hash("mymod:ender_pouch")
+    let dyn_topic_h: u64 = id_hash("mymod:topic_pouch")
+    let cb_svc: u64 = marrow.service_hash("mymod.preview.v1")
+    let topic_h: u64 = marrow.service_hash(API_PREVIEW_TOPIC_ID)
+
+    let st_slots: [marrow.ContainerSlot; 1] = [
+        marrow.ContainerSlot { slot: 0u16, flags: 0u16, count: 12u32, item_hash: iron_h, meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32 },
+    ]
+    marrow.sim_set_item_container(
+        s,
+        400u32,
+        marrow.ItemContainerInfo { flags: marrow.CONTAINER_INFO_HAS_CONTAINER, slot_count: 9u32, non_empty_count: 1u32, selected_index: -1i32, loot_table_bytes: 0u32, custom_data_bytes: 0u32 },
+        st_slots,
+        "",
+    )
+    marrow.sim_register_service_reply(s, cb_svc, 7u16, enc.view_of())
+    // Spoofed topic reply from slot 99 (must be ignored) followed by genuine reply from owner slot 5.
+    let spoof_items: [PreviewItem; 1] = [preview_item_new(0u16, gold_h, 999i64, 0u32)]
+    marrow.sim_add_topic_reply(s, topic_h, 99u32, OP_PREVIEW_QUERY, api_encode_preview_response(spoof_items, .None, .None).view_of())
+    let real_items: [PreviewItem; 1] = [preview_item_new(0u16, iron_h, 42i64, 0u32)]
+    marrow.sim_add_topic_reply(s, topic_h, 5u32, OP_PREVIEW_QUERY, api_encode_preview_response(real_items, .None, .None).view_of())
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = 640i32
+        st.viewport_h = 360i32
+        st.config.insert("ui.mc_container_screen", "true")
+    })
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+        marrow.Save.cfg_set("preview.generic_container_preview", "false")
+        on_config_reload()
+        marrow.sim_set_key(s, marrow.KEY_LEFT_SHIFT, true)
+
+        assert on_service_call(3u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(static_h, 1000i32, 9u16, 3u16, 3u16, both, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_OK
+        assert on_service_call(4u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(dyn_svc_h, 1000i32, 9u16, 3u16, 3u16, both, 7u16, 0u64, cb_svc).view_of())[0u64] == API_STATUS_OK
+        assert on_service_call(5u32, 0u64, svc, OP_REGISTER_PROVIDER, api_encode_register_provider(dyn_topic_h, 1000i32, 9u16, 3u16, 3u16, both | API_PROV_FLAG_USE_TOPIC_CALLBACK, 0u16, 0u64, 0u64).view_of())[0u64] == API_STATUS_OK
+
+        // 3a. Static provider shows preview even with generic_container_preview = false, and makes zero bus calls.
+        let tctx: marrow.TooltipContext = marrow.TooltipContext {
+            item_hash: static_h, meta_id: 400u32, count: 1u32,
+            flags: marrow.TOOLTIP_FLAG_SHIFT | marrow.TOOLTIP_FLAG_FROM_SLOT_WIDGET,
+            container_id: 0i32, slot_index: 0i32, slot_x: 10i32, slot_y: 10i32, slot_w: 16i32, slot_h: 16i32,
+            mouse_x: 18i32, mouse_y: 18i32, kind: marrow.TOOLTIP_KIND_LINES, pad0: 0u8, pad1: 0u16,
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(tctx))
+        })
+        on_item_tooltip()
+        let (st_comps, calls_after_static): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(s, |mut st: marrow.SimState| {
+            (st.tooltip.components.len(), st.service_bus.calls.len())
+        })
+        assert st_comps == 1u64 && calls_after_static == 0u64
+
+        // 3b. Dynamic service_call provider works with meta_id == 0 and renders "2.5k".
+        tctx.item_hash = dyn_svc_h
+        tctx.meta_id = 0u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(tctx))
+        })
+        on_item_tooltip()
+        let tag_dyn: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| {
+            if st.tooltip.components.len() > 0u64 { st.tooltip.components[0u64].slot_tag } else { 0u32 }
+        })
+        assert tag_dyn >= 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_placement(mut st, tag_dyn, marrow.TooltipPlacement {
+                tooltip_x: 50i32, tooltip_y: 50i32, tooltip_w: 100i32, tooltip_h: 50i32,
+                image_x: 50i32, image_y: 60i32, image_w: 50i32, image_h: 36i32,
+            })
+        })
+        on_hud_2d()
+        let saw_25k: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| {
+            let found: bool = false
+            let i: u64 = 0u64
+            while i < st.glyphs.len() {
+                if st.glyphs[i].content == "2.5k" { found = true }
+                i += 1u64
+            }
+            found
+        })
+        assert saw_25k
+
+        // Trapped dynamic service fails closed with no preview component.
+        marrow.sim_register_service_error(s, cb_svc, 7u16, marrow.SERVICE_ERR_TRAPPED)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(tctx))
+        })
+        on_item_tooltip()
+        let trap_comps: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| st.tooltip.components.len())
+        assert trap_comps == 0u64
+
+        // 3c. Dynamic topic provider accepts only owner slot 5 ("42"), ignoring spoofed slot 99 ("999").
+        marrow.sim_advance_frame(s)
+        tctx.item_hash = dyn_topic_h
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_context(mut st, .Some(tctx))
+        })
+        on_item_tooltip()
+        let tag_top: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| {
+            if st.tooltip.components.len() > 0u64 { st.tooltip.components[0u64].slot_tag } else { 0u32 }
+        })
+        assert tag_top >= 1u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_tooltip_placement(mut st, tag_top, marrow.TooltipPlacement {
+                tooltip_x: 50i32, tooltip_y: 50i32, tooltip_w: 100i32, tooltip_h: 50i32,
+                image_x: 50i32, image_y: 60i32, image_w: 50i32, image_h: 36i32,
+            })
+        })
+        on_hud_2d()
+        let (saw_42, saw_999): (bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool)>(s, |mut st: marrow.SimState| {
+            let a: bool = false
+            let b: bool = false
+            let i: u64 = 0u64
+            while i < st.glyphs.len() {
+                if st.glyphs[i].content == "42" { a = true }
+                if st.glyphs[i].content == "999" { b = true }
+                i += 1u64
+            }
+            (a, b)
+        })
+        assert saw_42 && !saw_999
 
         on_shutdown()
     }

@@ -48,6 +48,10 @@ pub struct LiveState {
     pub saved_cfg: Config
     /// Sorted registry of all 68 explicit vanilla preview providers.
     pub providers: ProviderRegistry
+    /// Bounded runtime registry of third-party providers and color keys (`shulkerboxtooltip.api.v1`).
+    pub api: CustomApiRegistry
+    /// Lazily allocated scratch buffer for dynamic cross-mod preview callbacks (empty until first use).
+    pub api_scratch: Vec<u8>
     /// Current held preview/full/lock key snapshot.
     pub keys: PreviewKeyState
     /// Active slot-tooltip lock state (`SlotTooltipLock`).
@@ -119,6 +123,8 @@ pub fn LiveState.new() -> LiveState {
         active_cfg: d
         saved_cfg: d
         providers: ProviderRegistry.vanilla()
+        api: CustomApiRegistry.new()
+        api_scratch: Vec.new<u8>()
         keys: PreviewKeyState.idle()
         slot_lock: SlotLockState.new()
         host_lock_active: false
@@ -458,13 +464,122 @@ pub fn load_stack_preview_data(
     meta
 }
 
+priv fn hk_load_custom_stack_preview(
+    mut st: LiveState,
+    cp: CustomProvider,
+    item_hash: u64,
+    meta_id: u32,
+    hide_tooltip_flag: bool,
+    mut out_items: Vec<PreviewItem>,
+) -> PreviewStackMeta needs { marrow.Core, marrow.WorldRead } {
+    out_items.clear()
+    let meta: PreviewStackMeta = PreviewStackMeta.new(item_hash)
+    meta.meta_id = meta_id
+    meta.has_owner = true
+    meta.ec_has_cache = st.ec_cache.has_cached
+    if hide_tooltip_flag {
+        meta.flags = meta.flags | META_FLAG_HIDE_TOOLTIP
+    }
+    let info_non_empty: u32 = 0u32
+    if meta_id != META_ID_EMPTY && meta_id != META_ID_INVALID {
+        if marrow.WorldRead.item_container_info(meta_id) is .Some(info) {
+            if (info.flags & marrow.CONTAINER_INFO_HAS_CONTAINER) != 0u32 {
+                meta.flags = meta.flags | META_FLAG_HAS_CONTAINER
+            }
+            if (info.flags & marrow.CONTAINER_INFO_HAS_BUNDLE) != 0u32 {
+                meta.flags = meta.flags | META_FLAG_HAS_BUNDLE
+                meta.bundle_size = info.slot_count
+                meta.bundle_selected_index = info.selected_index
+            }
+            if (info.flags & marrow.CONTAINER_INFO_HAS_LOOT_TABLE) != 0u32 {
+                meta.flags = meta.flags | META_FLAG_HAS_LOOT_TABLE
+            }
+            if (info.flags & marrow.CONTAINER_INFO_HAS_BLOCK_ENTITY_DATA) != 0u32 {
+                meta.flags = meta.flags | META_FLAG_HAS_BLOCK_ENTITY_DATA
+            }
+            if (info.flags & marrow.CONTAINER_INFO_HIDE_TOOLTIP) != 0u32 {
+                meta.flags = meta.flags | META_FLAG_HIDE_TOOLTIP
+            }
+            if (info.flags & marrow.CONTAINER_INFO_HAS_CUSTOM_DATA) != 0u32 {
+                meta.flags = meta.flags | META_FLAG_HAS_CUSTOM_DATA
+            }
+            if (meta.flags & META_FLAG_HIDE_TOOLTIP) != 0u32 {
+                return meta
+            }
+            if (meta.flags & META_FLAG_HAS_LOOT_TABLE) != 0u32 && info.loot_table_bytes > 0u32 {
+                let lt_buf: [u8; 256] = [0u8; 256]
+                let n: u32 = marrow.WorldRead.item_container_loot_table(meta_id, mut lt_buf)
+                if n > 0u32 {
+                    let take: u64 = if n.to_u64() > 256u64 { 256u64 } else { n.to_u64() }
+                    let s: str = std.text.from_utf8_slice(lt_buf[0u64..take]) ?? ""
+                    if is_safe_identifier(s, MAX_LOOT_TABLE_BYTES) {
+                        meta.loot_table_id = s
+                    }
+                }
+            }
+            if (meta.flags & META_FLAG_HAS_CUSTOM_DATA) != 0u32
+                && info.custom_data_bytes > 0u32
+                && info.custom_data_bytes.to_u64() <= MAX_OVERRIDE_NBT_BYTES
+            {
+                if hk_read_custom_overrides(meta_id, info.custom_data_bytes.to_u64()) is .Some(ov) {
+                    meta.overrides = move ov
+                }
+            }
+            info_non_empty = info.non_empty_count
+        }
+    }
+    if (meta.flags & META_FLAG_HIDE_TOOLTIP) != 0u32 {
+        return meta
+    }
+    let can_loot: bool = (cp.flags & API_PROV_FLAG_CAN_USE_LOOT_TABLES) != 0u16
+    if can_loot && (meta.flags & META_FLAG_HAS_LOOT_TABLE) != 0u32 {
+        return meta
+    }
+    if custom_provider_is_dynamic(cp) {
+        let scratch: Vec<u8> = std.mem.replace<Vec<u8>>(mut st.api_scratch, Vec.new<u8>())
+        let dm: DynamicPreviewMeta = api_fetch_dynamic_preview(cp, item_hash, meta_id, meta.flags, mut scratch, mut out_items)
+        st.api_scratch = move scratch
+        if dm.handled {
+            if dm.active_slot_count is .Some(act) {
+                if meta.overrides.active_slot_count.is_none() {
+                    meta.overrides.active_slot_count = .Some(act)
+                }
+            }
+            if dm.color_rgb is .Some(rgb) {
+                if meta.overrides.window_color == .None {
+                    meta.overrides.window_color = .Rgb { rgb }
+                }
+            }
+        }
+        return meta
+    }
+    if info_non_empty > 0u32 && st.cslot_scratch.len() > 0u64 {
+        let scratch: Vec<marrow.ContainerSlot> = std.mem.replace<Vec<marrow.ContainerSlot>>(mut st.cslot_scratch, Vec.new<marrow.ContainerSlot>())
+        let total: u32 = marrow.WorldRead.item_container_slots(meta_id, 0u32, mut scratch.view_of_mut())
+        let copied: u64 = if total.to_u64() < scratch.len() { total.to_u64() } else { scratch.len() }
+        let i: u64 = 0u64
+        while i < copied {
+            let it: PreviewItem = preview_item_from_container_slot(scratch[i])
+            if !preview_item_is_empty(it) && it.slot.to_u32() < MAX_PREVIEW_SLOTS {
+                out_items.push(it)
+            }
+            i += 1u64
+        }
+        st.cslot_scratch = move scratch
+    }
+    meta
+}
+
 priv fn hk_load_stack_preview(
     mut st: LiveState,
     item_hash: u64,
     meta_id: u32,
     hide_tooltip_flag: bool,
     mut out_items: Vec<PreviewItem>,
-) -> PreviewStackMeta needs { marrow.WorldRead } {
+) -> PreviewStackMeta needs { marrow.Core, marrow.WorldRead } {
+    if api_winning_provider(st.api, st.providers, item_hash) is .Some(cp) {
+        return hk_load_custom_stack_preview(mut st, cp, item_hash, meta_id, hide_tooltip_flag, mut out_items)
+    }
     let cfg: Config = st.active_cfg
     let ec: EnderChestCache = st.ec_cache
     let scratch: Vec<marrow.ContainerSlot> = std.mem.replace<Vec<marrow.ContainerSlot>>(mut st.cslot_scratch, Vec.new<marrow.ContainerSlot>())
@@ -516,13 +631,13 @@ pub fn render_preview_for_stack(
         return preview_draw_result_empty()
     }
     let non_empty: u32 = count_non_empty_items(full_items)
-    let .Some(rp) = resolve_provider(st.providers, st.active_cfg, meta, non_empty) else {
+    let .Some(rp) = resolve_provider_with_api(st.providers, st.api, st.active_cfg, meta, non_empty) else {
         return preview_draw_result_empty()
     }
     if !rp.should_display {
         return preview_draw_result_empty()
     }
-    let ptype: PreviewType = compute_preview_type(st.active_cfg, st.keys, rp.full_preview_available)
+    let ptype: PreviewType = compute_resolved_preview_type(st.active_cfg, rp, st.keys)
     if ptype == .NoPreview {
         return preview_draw_result_empty()
     }
@@ -688,6 +803,34 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
     hk_clear_transient_ui(mut sl[0u64])
     marrow.state_release<StateAnchor>(move lease)
     marrow.Core.log(marrow.LogLevel.Info, "shulkerboxtooltip initialized (68 providers, 37 colors)")
+}
+
+/// Synchronous cross-mod service handler for `shulkerboxtooltip.api.v1` (`has_services: true`).
+pub fn on_service_call(
+    caller_slot: u32,
+    caller_caps: u64,
+    service_hash: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> needs { marrow.Core } {
+    if service_hash != marrow.service_hash(API_SERVICE_ID) {
+        return Vec.new<u8>()
+    }
+    if op == OP_API_VERSION {
+        if req.len() != 0u64 {
+            return api_encode_status(API_STATUS_BAD_REQ, 0u8)
+        }
+        return api_encode_version_resp()
+    }
+    let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else {
+        return api_encode_status(API_STATUS_BUSY, 0u8)
+    }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let api: CustomApiRegistry = std.mem.replace<CustomApiRegistry>(mut sl[0u64].api, CustomApiRegistry.new())
+    let resp: Vec<u8> = api_dispatch(mut api, sl[0u64].providers, caller_slot, caller_caps, op, req)
+    sl[0u64].api = move api
+    marrow.state_release<StateAnchor>(move lease)
+    resp
 }
 
 /// One-time mod shutdown: flushes Ender Chest cache, clears transient UI, and drops `LiveState`.
@@ -973,7 +1116,7 @@ pub fn on_screen_mouse() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Wo
     let items: Vec<PreviewItem> = Vec.with_capacity<PreviewItem>(64u64)
     let meta: PreviewStackMeta = hk_load_stack_preview(mut sl[0u64], item_hash, eff_meta, false, mut items)
     let non_empty: u32 = count_non_empty_items(items.view_of())
-    let .Some(rp) = resolve_provider(sl[0u64].providers, cfg, meta, non_empty) else {
+    let .Some(rp) = resolve_provider_with_api(sl[0u64].providers, sl[0u64].api, cfg, meta, non_empty) else {
         marrow.state_release<StateAnchor>(move lease)
         return
     }
@@ -981,7 +1124,7 @@ pub fn on_screen_mouse() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Wo
         marrow.state_release<StateAnchor>(move lease)
         return
     }
-    let ptype: PreviewType = compute_preview_type(cfg, sl[0u64].keys, rp.full_preview_available)
+    let ptype: PreviewType = compute_resolved_preview_type(cfg, rp, sl[0u64].keys)
     let merged_n: u64 = if ptype == .Compact {
         merge_inventory_into(
             items.view_of(),
@@ -1049,6 +1192,7 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.As
 
     let cfg: Config = sl[0u64].active_cfg
     let is_explicit: bool = provider_lookup_hash(sl[0u64].providers, ctx.item_hash).is_some()
+        || api_lookup_provider(sl[0u64].api, ctx.item_hash).is_some()
     let has_meta: bool = ctx.meta_id != META_ID_EMPTY && ctx.meta_id != META_ID_INVALID
 
     // Zero-upcall fast path for ordinary unpatched non-container items.
@@ -1074,7 +1218,7 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.As
     }
 
     let non_empty: u32 = count_non_empty_items(items.view_of())
-    let .Some(rp) = resolve_provider(sl[0u64].providers, cfg, meta, non_empty) else {
+    let .Some(rp) = resolve_provider_with_api(sl[0u64].providers, sl[0u64].api, cfg, meta, non_empty) else {
         if suppress != 0u32 {
             let _: bool = marrow.Ui.tooltip_suppress(suppress)
         }
@@ -1100,6 +1244,8 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.As
         let was_locked: bool = sl[0u64].slot_lock.locked
         let prev_cid: i32 = sl[0u64].slot_lock.container_id
         let prev_sidx: u32 = sl[0u64].slot_lock.slot_index
+        let prev_kb: bool = sl[0u64].slot_lock.is_keyboard_lock
+        let prev_krect: IntRect = sl[0u64].slot_lock.keyboard_rect
         let srect: IntRect = IntRect { x: ctx.slot_x, y: ctx.slot_y, w: ctx.slot_w, h: ctx.slot_h }
         let allow: bool = slot_lock_update(
             mut sl[0u64].slot_lock,
@@ -1115,9 +1261,11 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.As
             srect,
         )
         let now_locked: bool = sl[0u64].slot_lock.locked
-        if now_locked && (!was_locked || !sl[0u64].host_lock_active || prev_cid != sl[0u64].slot_lock.container_id || prev_sidx != sl[0u64].slot_lock.slot_index) {
-            let ax: i32 = if sl[0u64].slot_lock.is_keyboard_lock { ctx.slot_x } else { sl[0u64].slot_lock.mouse_lock_x }
-            let ay: i32 = if sl[0u64].slot_lock.is_keyboard_lock { ctx.slot_y } else { sl[0u64].slot_lock.mouse_lock_y }
+        let kb_changed: bool = prev_kb != sl[0u64].slot_lock.is_keyboard_lock
+            || (sl[0u64].slot_lock.is_keyboard_lock && prev_krect != sl[0u64].slot_lock.keyboard_rect)
+        if now_locked && (!was_locked || !sl[0u64].host_lock_active || prev_cid != sl[0u64].slot_lock.container_id || prev_sidx != sl[0u64].slot_lock.slot_index || kb_changed) {
+            let ax: i32 = if sl[0u64].slot_lock.is_keyboard_lock { sl[0u64].slot_lock.keyboard_rect.x } else { sl[0u64].slot_lock.mouse_lock_x }
+            let ay: i32 = if sl[0u64].slot_lock.is_keyboard_lock { sl[0u64].slot_lock.keyboard_rect.y } else { sl[0u64].slot_lock.mouse_lock_y }
             sl[0u64].host_lock_active = marrow.Ui.tooltip_lock_slot(
                 sl[0u64].slot_lock.container_id,
                 sl[0u64].slot_lock.slot_index.to_i32(),
@@ -1154,7 +1302,7 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.As
 
     // Reserve embedded spacer (INSIDE) or zero-size tracker (OUTSIDE*) and stage FramePreview.
     if preview_active {
-        let ptype: PreviewType = compute_preview_type(cfg, sl[0u64].keys, rp.full_preview_available)
+        let ptype: PreviewType = compute_resolved_preview_type(cfg, rp, sl[0u64].keys)
         let merged_n: u64 = merge_inventory_into(
             items.view_of(),
             rp.inv_max_size,
@@ -1308,6 +1456,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, 
             let in_lines: Vec<TooltipLine> = query_item_tooltip_lines(dr.hovered_item.item_hash, dr.hovered_item.meta_id)
             let inner_r: IntRect = draw_inner_item_tooltip(in_lines.view_of(), mx, my, sw, sh)
             let is_nested_container: bool = (dr.hovered_item.flags & (ITEM_PREVIEW_FLAG_HAS_CONTAINER | ITEM_PREVIEW_FLAG_HAS_BUNDLE)) != 0u16
+                || api_lookup_provider(sl[0u64].api, dr.hovered_item.item_hash).is_some()
             if is_nested_container && inner_r.w > 0i32 && 1u32 < MAX_NESTED_DEPTH {
                 let n_items: Vec<PreviewItem> = Vec.with_capacity<PreviewItem>(32u64)
                 let n_meta: PreviewStackMeta = hk_load_stack_preview(

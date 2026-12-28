@@ -169,17 +169,10 @@ pub fn slot_lock_update(
         lock.slot_index = slot_index
         lock.item_hash = item_hash
         lock.meta_id = meta_id
-        if keyboard_nav {
-            lock.is_keyboard_lock = true
-            lock.keyboard_rect = slot_rect
-            lock.mouse_lock_x = COORD_UNSET
-            lock.mouse_lock_y = COORD_UNSET
-        } else {
-            lock.is_keyboard_lock = false
-            lock.mouse_lock_x = mouse_x
-            lock.mouse_lock_y = mouse_y
-            lock.keyboard_rect = IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
-        }
+        lock.is_keyboard_lock = false
+        lock.mouse_lock_x = mouse_x
+        lock.mouse_lock_y = mouse_y
+        lock.keyboard_rect = IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
     }
     if !lock.locked {
         return true
@@ -193,6 +186,17 @@ pub fn slot_lock_update(
     }
     lock.item_hash = item_hash
     lock.meta_id = meta_id
+    // Once keyboard navigation activates on a locked tooltip, keep using the slot's
+    // keyboard rectangle so alternating input methods never snaps back to the mouse
+    // (matches upstream commit 56763e0).
+    if keyboard_nav {
+        lock.is_keyboard_lock = true
+    }
+    if lock.is_keyboard_lock {
+        lock.keyboard_rect = slot_rect
+        lock.mouse_lock_x = COORD_UNSET
+        lock.mouse_lock_y = COORD_UNSET
+    }
     true
 }
 
