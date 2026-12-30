@@ -135,7 +135,7 @@ Note on `crafter`, `campfire`, and `jukebox`: in upstream `ShulkerBoxTooltip.jav
 
 - **Marrow SDK gap (`Exit Minecraft` button):** The `Exit Minecraft` button in the restart-required modal is omitted because the Marrow SDK exposes no client-process stop/exit API (`Minecraft.stop()`).
 - **Keyboard-lock input source note:** Upstream `56763e0` checks `Minecraft.getLastInputType().isKeyboard()`. Marrow exposes `TOOLTIP_FLAG_KEYBOARD_FOCUS` on `TooltipContext` (no standalone `last_input_type` query), so `on_item_tooltip` latches `is_keyboard_lock` whenever `TOOLTIP_FLAG_KEYBOARD_FOCUS` is observed on a locked slot and keeps pinning to `keyboard_rect` until unlocked.
-- **Upstream `ec2c3f1` follow-up:** Between `93da9fd` and `56763e0`, upstream also landed `ec2c3f1` (cancel mouse clicks inside a locked preview window, upstream `#267`). That change is outside `#6` and remains a follow-up for `on_screen_mouse` (`SCREEN_MOUSE_PRESS_PRE`).
+- **Upstream `ec2c3f1` (locked-preview click cancel, upstream `#267`):** Implemented via `SlotLockState.rendered_area` (`layout.blood`) and `on_screen_mouse` (`SCREEN_MOUSE_PRESS_PRE` + `Core.cancel_event()` in `hooks.blood`).
 - **Mod Menu integration:** `v0.0.2` wires `MCAT` metadata, a clean-room 64x64 pixel-art icon (`assets/shulkerboxtooltip/icon.png`), `has_config_screen: true`, and `SCREEN_EVENT_OPEN_CONFIG` (`SCREEN_FLAG_ALLOW_OVER_MENU`) so clicking Configure in Mod Menu opens `ConfigScreen` from both the Title Screen and the Pause Menu and returns cleanly on close.
 - **Verification (`0bf3194f`, Minecraft `26.4.1`):**
   - `marrow check . --strict-wiring`: 1 package, 6 edges, 0 cycles, 0 violations.

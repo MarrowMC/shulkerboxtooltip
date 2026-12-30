@@ -1053,13 +1053,40 @@ pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
     }
 }
 
-/// Screen mouse hook (`HOOK_SCREEN_MOUSE`): allows scrolling through ALL items in an enhanced
+/// Screen mouse hook (`HOOK_SCREEN_MOUSE`): cancels mouse presses inside a locked preview
+/// window (upstream `ec2c3f1` / `#267`), and allows scrolling through ALL items in an enhanced
 /// bundle preview (`VANILLA_PLUS` or `SHULKERBOXTOOLTIP`), bypassing vanilla's 12-item cap
 /// and walking the sorted compact-preview order in `COMPACT` mode.
 pub fn on_screen_mouse() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.WorldRead, marrow.MenuWrite } {
     let .Some(ev) = marrow.Input.screen_mouse_event() else { return }
+    if (ev.flags & marrow.SCREEN_MOUSE_FLAG_CONSUMED) != 0u8 {
+        return
+    }
+    if ev.kind == marrow.SCREEN_MOUSE_PRESS_PRE {
+        let .Some(lease) = marrow.state_claim<StateAnchor>(|| hk_make_anchor()) else { return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if !(sl[0u64].config_screen.open && hk_is_own_config_screen())
+            && sl[0u64].active_cfg.preview.enable
+            && sl[0u64].slot_lock.locked
+        {
+            hk_refresh_keys(mut sl[0u64])
+            if !sl[0u64].keys.lock_down {
+                hk_unlock_slot(mut sl[0u64])
+            } else if slot_lock_contains_pos(sl[0u64].slot_lock, ev.x, ev.y) {
+                let on_marrow_screen: bool = if marrow.Ui.menu_screen_info() is .Some(msi) {
+                    (msi.flags & marrow.MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32
+                } else {
+                    false
+                }
+                if !on_marrow_screen {
+                    marrow.Core.cancel_event()
+                }
+            }
+        }
+        marrow.state_release<StateAnchor>(move lease)
+        return
+    }
     if ev.kind != marrow.SCREEN_MOUSE_SCROLL_PRE
-        || (ev.flags & marrow.SCREEN_MOUSE_FLAG_CONSUMED) != 0u8
         || !std.f64.is_finite(ev.dy)
         || ev.dy == 0.0f64
     {
@@ -1434,6 +1461,14 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, 
         0u32,
     )
 
+    if fp.is_locked && sl[0u64].slot_lock.locked {
+        let area: IntRect = if dr.drawn {
+            IntRect { x: dr.placement.x, y: dr.placement.y, w: dr.placement.viewport_w, h: dr.placement.viewport_h }
+        } else {
+            IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        }
+        slot_lock_update_rendered_area(mut sl[0u64].slot_lock, area)
+    }
     if dr.drawn {
         // Bundle (or overridden) selected-item styled hover-name tooltip.
         if !preview_item_is_empty(dr.selected_item) {

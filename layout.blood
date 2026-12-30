@@ -102,6 +102,10 @@ pub struct SlotLockState {
     pub is_keyboard_lock: bool
     /// Focused slot widget rectangle when locked via keyboard navigation.
     pub keyboard_rect: IntRect
+    /// Whether `rendered_area` holds the locked preview's last rendered bounds.
+    pub has_rendered_area: bool
+    /// Last rendered GUI-space bounds of the locked preview window (upstream `ec2c3f1` / `#267`).
+    pub rendered_area: IntRect
 }
 
 /// Returns an unlocked `SlotLockState`.
@@ -117,6 +121,8 @@ pub fn SlotLockState.new() -> SlotLockState {
         mouse_lock_y: COORD_UNSET
         is_keyboard_lock: false
         keyboard_rect: IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        has_rendered_area: false
+        rendered_area: IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
     }
 }
 
@@ -132,6 +138,38 @@ pub fn slot_lock_reset(mut lock: SlotLockState) {
     lock.mouse_lock_y = COORD_UNSET
     lock.is_keyboard_lock = false
     lock.keyboard_rect = IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+    lock.has_rendered_area = false
+    lock.rendered_area = IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+}
+
+/// Records the last rendered GUI-space bounds of the currently locked preview window.
+/// Clears `has_rendered_area` when unlocked or when `area` is empty.
+@budget(max_heap_allocs: 0)
+pub fn slot_lock_update_rendered_area(mut lock: SlotLockState, area: IntRect) {
+    if lock.locked && area.w > 0i32 && area.h > 0i32 {
+        lock.has_rendered_area = true
+        lock.rendered_area = area
+    } else {
+        lock.has_rendered_area = false
+        lock.rendered_area = IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+    }
+}
+
+/// Returns `true` when `lock` is active and `(x, y)` lies inside its half-open rendered
+/// preview bounds `[x, x + w) x [y, y + h)` (matches upstream `SlotTooltipLock.isPosInsideLockedPreview`).
+@budget(max_heap_allocs: 0)
+pub fn slot_lock_contains_pos(lock: SlotLockState, x: f64, y: f64) -> bool {
+    if !lock.locked || !lock.has_rendered_area || !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        return false
+    }
+    if lock.rendered_area.w <= 0i32 || lock.rendered_area.h <= 0i32 {
+        return false
+    }
+    let left: f64 = lock.rendered_area.x.to_f64()
+    let top: f64 = lock.rendered_area.y.to_f64()
+    let right: f64 = left + lock.rendered_area.w.to_f64()
+    let bottom: f64 = top + lock.rendered_area.h.to_f64()
+    x >= left && x < right && y >= top && y < bottom
 }
 
 /// Returns `true` when `lock` is currently held by `(container_id, slot_index)`.
@@ -173,6 +211,8 @@ pub fn slot_lock_update(
         lock.mouse_lock_x = mouse_x
         lock.mouse_lock_y = mouse_y
         lock.keyboard_rect = IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        lock.has_rendered_area = false
+        lock.rendered_area = IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
     }
     if !lock.locked {
         return true
