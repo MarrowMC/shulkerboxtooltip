@@ -1412,8 +1412,56 @@ test "live_item_tooltip_lock_inner_tooltip_ec_sync_and_bundle_scroll_on_simhost"
         })
         assert saw_12k && saw_excal
 
-        // Releasing Ctrl unlocks host slot lock immediately on `on_input`.
+        // 2b. Mouse presses inside the locked preview's rendered bounds are cancelled (upstream #267 / ec2c3f1).
+        let pev: marrow.ScreenMouseEvent = marrow.screen_mouse_event_empty()
+        pev.kind = marrow.SCREEN_MOUSE_PRESS_PRE
+        pev.button = 0i32
+        pev.x = 130.0f64
+        pev.y = 114.0f64
+        marrow.sim_set_screen_mouse_event(s, .Some(pev))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.event_cancelled = false })
+        on_screen_mouse()
+        assert marrow.sim_event_cancelled(s)
+
+        // Right-click inside is also cancelled.
+        pev.button = 1i32
+        marrow.sim_set_screen_mouse_event(s, .Some(pev))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.event_cancelled = false })
+        on_screen_mouse()
+        assert marrow.sim_event_cancelled(s)
+
+        // Already-consumed press and non-press release events are left untouched.
+        pev.flags = marrow.SCREEN_MOUSE_FLAG_CONSUMED
+        marrow.sim_set_screen_mouse_event(s, .Some(pev))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.event_cancelled = false })
+        on_screen_mouse()
+        assert !marrow.sim_event_cancelled(s)
+
+        pev.flags = 0u8
+        pev.kind = marrow.SCREEN_MOUSE_RELEASE_PRE
+        marrow.sim_set_screen_mouse_event(s, .Some(pev))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.event_cancelled = false })
+        on_screen_mouse()
+        assert !marrow.sim_event_cancelled(s)
+
+        // Press outside the rendered preview window passes through.
+        pev.kind = marrow.SCREEN_MOUSE_PRESS_PRE
+        pev.button = 0i32
+        pev.x = 10.0f64
+        pev.y = 10.0f64
+        marrow.sim_set_screen_mouse_event(s, .Some(pev))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.event_cancelled = false })
+        on_screen_mouse()
+        assert !marrow.sim_event_cancelled(s)
+
+        // Releasing Ctrl before `on_input` unlocks on `on_screen_mouse` and lets the click through.
         marrow.sim_set_key(s, marrow.KEY_LEFT_CONTROL, false)
+        pev.x = 130.0f64
+        pev.y = 114.0f64
+        marrow.sim_set_screen_mouse_event(s, .Some(pev))
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.event_cancelled = false })
+        on_screen_mouse()
+        assert !marrow.sim_event_cancelled(s)
         on_input()
         let still_locked: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| st.tooltip.lock.active)
         assert !still_locked
@@ -1576,6 +1624,45 @@ test "screen_lifecycle_open_config_and_return" {
 
         on_shutdown()
     }
+}
+
+test "slot_lock_rendered_area_half_open_bounds_and_reset" {
+    let lock: SlotLockState = SlotLockState.new()
+    let area: IntRect = IntRect { x: 100i32, y: 80i32, w: 50i32, h: 40i32 }
+    let slot_r: IntRect = IntRect { x: 10i32, y: 10i32, w: 16i32, h: 16i32 }
+
+    // Unlocked state ignores rendered area updates.
+    slot_lock_update_rendered_area(mut lock, area)
+    assert !lock.has_rendered_area
+    assert !slot_lock_contains_pos(lock, 120.0f64, 100.0f64)
+
+    // Lock and record bounds: [100, 150) x [80, 120).
+    assert slot_lock_update(mut lock, true, 1i32, 0u32, 42u64, 0u32, true, 12i32, 12i32, false, slot_r)
+    assert !slot_lock_contains_pos(lock, 120.0f64, 100.0f64)
+    slot_lock_update_rendered_area(mut lock, area)
+    assert lock.has_rendered_area
+    assert slot_lock_contains_pos(lock, 100.0f64, 80.0f64)
+    assert slot_lock_contains_pos(lock, 149.99f64, 119.99f64)
+    assert !slot_lock_contains_pos(lock, 99.99f64, 80.0f64)
+    assert !slot_lock_contains_pos(lock, 100.0f64, 79.99f64)
+    assert !slot_lock_contains_pos(lock, 150.0f64, 100.0f64)
+    assert !slot_lock_contains_pos(lock, 120.0f64, 120.0f64)
+    assert !slot_lock_contains_pos(lock, std.f64.NAN, 100.0f64)
+    assert !slot_lock_contains_pos(lock, 120.0f64, std.f64.INFINITY)
+
+    // Empty area clears the stored bounds.
+    slot_lock_update_rendered_area(mut lock, IntRect { x: 100i32, y: 80i32, w: 0i32, h: 40i32 })
+    assert !lock.has_rendered_area
+    assert !slot_lock_contains_pos(lock, 120.0f64, 100.0f64)
+
+    // Switching containers or resetting clears rendered_area.
+    slot_lock_update_rendered_area(mut lock, area)
+    assert slot_lock_contains_pos(lock, 120.0f64, 100.0f64)
+    assert slot_lock_update(mut lock, true, 2i32, 0u32, 43u64, 0u32, true, 12i32, 12i32, false, slot_r)
+    assert !lock.has_rendered_area
+    slot_lock_update_rendered_area(mut lock, area)
+    slot_lock_reset(mut lock)
+    assert !lock.has_rendered_area && !slot_lock_contains_pos(lock, 120.0f64, 100.0f64)
 }
 
 test "slot_lock_keyboard_nav_sticky_across_mouse_alternation" {
